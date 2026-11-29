@@ -163,6 +163,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clipToBounds
+import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.zIndex
@@ -422,9 +424,17 @@ private fun MainScreen(
     // List tools: filter chips, search, details popup
     var filter by rememberSaveable { mutableStateOf(DownloadFilter.ALL) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
-    // Search box opens / closes at once, with NO animation. The text field is created ahead of time (hidden, zero
-    // height), so opening only changes one number: nothing heavy is built in the frame that shows it.
+    // Search box opens / closes with a short glide (0 -> 1). The text field is created ahead of time (hidden, zero
+    // height). The progress number is read ONLY in the layout phase, so nothing recomposes while it animates, and
+    // the cards keep one fixed size, so the list below just slides down / up smoothly instead of jumping.
     val searchBoxPx = with(LocalDensity.current) { 54.dp.toPx() } // 44dp field + 10dp bottom padding
+    val searchProgress = remember { Animatable(if (searchOpen) 1f else 0f) }
+    LaunchedEffect(searchOpen) {
+        searchProgress.animateTo(if (searchOpen) 1f else 0f, tween(220, easing = FastOutSlowInEasing))
+    }
+    // Height of the list area when the search box is closed. Saved only when the glide is settled, so the
+    // cards never change size while it moves.
+    var listAreaPx by remember { mutableStateOf(0) }
     var query by rememberSaveable { mutableStateOf("") }
     var detailsId by remember { mutableStateOf<Long?>(null) }
     var confirmDeleteFile by remember { mutableStateOf<DownloadItem?>(null) }
@@ -618,24 +628,37 @@ private fun MainScreen(
                     onFilter = { filter = it }
                 )
             }
-            // No open / close animation: the search box appears and disappears at once.
+            // Short open / close glide: the box slides down while it fades in; it takes real space only as it grows.
             if (downloads.isNotEmpty()) {
                 SearchField(
                     query = query,
                     onQueryChange = { query = it },
                     modifier = Modifier
-                        // closed: zero height and not placed (not drawn, not touchable); open: normal size
+                        .graphicsLayer { alpha = searchProgress.value }
+                        .clipToBounds()
+                        // closed: zero height and not placed (not drawn, not touchable)
                         .layout { measurable, constraints ->
                             val placeable = measurable.measure(constraints)
-                            val open = searchOpen
-                            layout(placeable.width, if (open) placeable.height else 0) {
-                                if (open) placeable.place(0, 0)
+                            val p = searchProgress.value
+                            val h = (placeable.height * p).roundToInt()
+                            layout(placeable.width, h) {
+                                if (p > 0f) placeable.place(0, h - placeable.height)
                             }
                         }
                         .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
                 )
             }
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            Box(
+                Modifier.weight(1f).fillMaxWidth().layout { measurable, constraints ->
+                    val p = searchProgress.value
+                    if (p == 0f || p == 1f) {
+                        val closedH = constraints.maxHeight + if (p == 1f) searchBoxPx.toInt() else 0
+                        if (closedH != listAreaPx) listAreaPx = closedH
+                    }
+                    val placeable = measurable.measure(constraints)
+                    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+                }
+            ) {
                 if (!listLoaded) {
                     // still reading the list: show nothing for a moment
                 } else if (downloads.isEmpty()) {
@@ -646,13 +669,12 @@ private fun MainScreen(
                     // The first screen still shows exactly 5 equal cards above the + button area, but the list
                     // itself now fills the whole space and scrolls freely (normal fling, no snapping). Cards glide
                     // under the bottom fade; the last card can scroll fully above the + button.
-                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                    if (listAreaPx > 0) Box(Modifier.fillMaxSize()) {
                         val density = LocalDensity.current
                         val gapPx = with(density) { 10.dp.roundToPx() }
                         val reservePx = with(density) { 100.dp.roundToPx() }
                         // the card size does not depend on the search box: opening it never resizes the cards
-                        val searchExtra = if (searchOpen) searchBoxPx.toInt() else 0
-                        val areaPx = (constraints.maxHeight + searchExtra - reservePx).coerceAtLeast(0)
+                        val areaPx = (listAreaPx - reservePx).coerceAtLeast(0)
                         val minCardPx = with(density) { 96.dp.roundToPx() }
                         val cardPx = ((areaPx - gapPx * 4) / 5).coerceAtLeast(minCardPx)
                         val cardHeight = with(density) { cardPx.toDp() }
