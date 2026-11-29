@@ -8,8 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -49,19 +47,6 @@ object DownloadNotifier {
     private const val FINISHED_BASE_ID = 1000
     private const val ACCENT = 0xFF2F8BFF.toInt()
     private const val MAX_LINES = 4
-
-    // A big, sharp bitmap for the round / square icon next to the text (Samsung shows it big, so a tiny
-    // vector or a small PNG looked blurry). Decoded once and kept.
-    @Volatile private var largeIconCache: Bitmap? = null
-    private fun largeIcon(context: Context): Bitmap? {
-        largeIconCache?.let { return it }
-        val opts = BitmapFactory.Options().apply { inScaled = false }
-        val bmp = runCatching {
-            BitmapFactory.decodeResource(context.applicationContext.resources, R.drawable.ic_notification_large, opts)
-        }.getOrNull()
-        largeIconCache = bmp
-        return bmp
-    }
 
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -127,7 +112,6 @@ object DownloadNotifier {
 
         val builder = NotificationCompat.Builder(context, CHANNEL_PROGRESS)
             .setSmallIcon(R.drawable.ic_notification)
-            .setLargeIcon(largeIcon(context))
             .setColor(ACCENT)
             .setContentTitle(title)
             .setContentText(text)
@@ -177,7 +161,6 @@ object DownloadNotifier {
         }
         return NotificationCompat.Builder(context, CHANNEL_PROGRESS)
             .setSmallIcon(R.drawable.ic_notification)
-            .setLargeIcon(largeIcon(context))
             .setColor(ACCENT)
             .setContentTitle(title)
             .setContentText(text)
@@ -205,7 +188,6 @@ object DownloadNotifier {
         val name = fileName.ifBlank { "Your file" }
         val notification = NotificationCompat.Builder(context, CHANNEL_DONE)
             .setSmallIcon(R.drawable.ic_notification)
-            .setLargeIcon(largeIcon(context))
             .setColor(ACCENT)
             .setContentTitle("Download complete")
             .setContentText(name)
@@ -226,7 +208,6 @@ object DownloadNotifier {
         val reason = error?.takeIf { it.isNotBlank() } ?: "Download failed"
         val notification = NotificationCompat.Builder(context, CHANNEL_DONE)
             .setSmallIcon(R.drawable.ic_notification)
-            .setLargeIcon(largeIcon(context))
             .setColor(ACCENT)
             .setContentTitle("Download failed")
             .setContentText("$name: $reason")
