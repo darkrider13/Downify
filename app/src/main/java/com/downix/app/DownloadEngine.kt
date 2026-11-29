@@ -51,7 +51,6 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLongArray
@@ -129,6 +128,46 @@ private class Gate(initial: Int) {
     }
 }
 
+/** One piece of a multi-connection download: bytes [start, end). [pos] is the next byte still to fetch. */
+private class Seg(val start: Long, @Volatile var end: Long, @Volatile var pos: Long) {
+    @Volatile var owned = false // true while a connection is working on it
+    val done: Long get() = (minOf(pos, end) - start).coerceAtLeast(0L)
+    val left: Long get() = (end - pos).coerceAtLeast(0L)
+}
+
+/** All pieces of one download. A free connection takes an unowned piece or splits the biggest running one. */
+private class Plan(val total: Long, initial: List<Seg>) {
+    private val segs = ArrayList<Seg>(initial)
+
+    @Synchronized fun take(): Seg? {
+        segs.firstOrNull { !it.owned && it.pos < it.end }?.let { it.owned = true; return it }
+        val victim = segs.filter { it.owned }.maxByOrNull { it.left } ?: return null
+        val p = victim.pos
+        val e = victim.end
+        if (e - p < MIN_SPLIT) return null
+        val mid = p + (e - p) / 2
+        val piece = Seg(mid, e, mid).also { it.owned = true }
+        segs.add(piece)   // add first, then shorten: a saved snapshot never has a gap
+        victim.end = mid
+        return piece
+    }
+
+    @Synchronized fun release(seg: Seg) { seg.owned = false }
+
+    @Synchronized fun progress(): Long = segs.sumOf { it.done }.coerceAtMost(total)
+
+    @Synchronized fun unfinished(): Seg? = segs.firstOrNull { it.pos < it.end }
+
+    @Synchronized fun snapshot(): String = buildString {
+        append("2,").append(total).append('\n')
+        for (s in segs) append(s.start).append(',').append(s.end).append(',').append(minOf(s.pos, s.end)).append('\n')
+    }
+
+    companion object {
+        private const val MIN_SPLIT = 2L * 1024 * 1024 // a running piece is split only when 2 MB or more is left
+    }
+}
+
 /** Problem that retrying cannot fix (no space, cannot write the file). */
 private class FatalDownloadException(message: String) : IOException(message)
 
@@ -195,16 +234,20 @@ class DownloadEngine(
         .stateIn(scope, SharingStarted.Eagerly, isAllowed(network.value, false))
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        // A connection that gets no data for 10 s is cut and opened again (stall detection, like IDM / 1DM).
+        .readTimeout(10, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
         // HTTP/2 would squeeze every "connection" into ONE TCP connection, and servers that limit speed per
-        // connection then limit the whole download. HTTP/1.1 = every chunk gets its own real TCP connection.
+        // connection then limit the whole download. HTTP/1.1 = every piece gets its own real TCP connection.
         .protocols(listOf(Protocol.HTTP_1_1))
-        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(32, 30, TimeUnit.SECONDS))
         .build()
+
+    /** For the first-byte probe: gives up after a few seconds so a hanging server is retried at once. */
+    private val probeClient = client.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
 
     private val _updates = MutableSharedFlow<DownloadUpdate>(
         extraBufferCapacity = 256,
@@ -318,10 +361,9 @@ class DownloadEngine(
     fun partialBytes(id: Long): Long {
         val single = partFile(id)
         if (single.exists()) return single.length()
-        // multi-connection download: the progress list lives in the .seg file
-        val seg = segFile(id)
-        if (!mpartFile(id).exists() || !seg.exists()) return 0L
-        return runCatching { seg.readLines()[1].split(',').sumOf { it.trim().toLong() } }.getOrDefault(0L)
+        // multi-connection download: the progress of every piece lives in the .seg file
+        if (!mpartFile(id).exists()) return 0L
+        return loadPlan(segFile(id))?.progress() ?: 0L
     }
 
     /** Remove leftover .part file (use when a download item is deleted from the list). */
@@ -405,9 +447,9 @@ class DownloadEngine(
 
         val data = mpartFile(id)
         if (!data.exists()) return null
-        val total = runCatching { segFile(id).readLines()[0].split(',')[1].toLong() }.getOrDefault(-1L)
-        if (total <= 0 || data.length() != total || partialBytes(id) != total) return null
-        meta.total = total
+        val plan = loadPlan(segFile(id)) ?: return null
+        if (data.length() != plan.total || plan.unfinished() != null) return null
+        meta.total = plan.total
         return data
     }
 
@@ -438,9 +480,14 @@ class DownloadEngine(
     /* ------------------ multi-connection download ------------------ */
 
     /**
-     * Like IDM / 1DM: the file is cut into chunks and [CONNECTIONS] connections fetch different chunks at
-     * the same time, which is much faster on servers that limit the speed of each single connection.
-     * Progress per chunk is kept in a .seg file, so pause / resume / app restart continue where they stopped.
+     * Same method as IDM / 1DM ("dynamic segmentation"):
+     *  - the file is cut into [CONNECTIONS] pieces, every connection streams its own piece with ONE long request;
+     *  - a connection that finishes takes half of the biggest piece that is still running (work stealing),
+     *    so all connections stay busy to the very end and very few new requests are needed;
+     *  - a connection that gets no data for a few seconds is dropped and opened again (read timeout);
+     *  - the extra connections are optional: when the server refuses them (403 / 429 / 503 / timeouts) they step
+     *    back quietly and the download goes on with fewer connections.
+     * Progress of every piece is kept in a .seg file, so pause / resume / app restart continue where they stopped.
      *
      * @return true = the whole file is in the .mpart file. false = this link can't be done this way
      * (no range support, small file, started with one connection earlier, server refuses extra connections);
@@ -457,21 +504,32 @@ class DownloadEngine(
         if (session.stop != null) throw CancellationException("stopped")
 
         // 1. Ask for the first byte: tells the size, whether ranges work, and the file name.
-        val probe = client.newCall(
-            LinkHeaders.apply(Request.Builder().url(url), url).header("Range", "bytes=0-0").build()
-        )
-        session.call = probe
+        //    A probe that hangs is dropped after a few seconds and tried again by itself (no manual pause / resume).
         var total = -1L
         var mime: String? = null
         var serverName: String? = null
-        probe.execute().use { resp ->
-            // 206 = the server serves parts; 200 = it ignored the Range header and sends the whole file
-            if (resp.code == 206) metas[id]?.resumable = true
-            else if (resp.code == 200) metas[id]?.resumable = false
-            if (resp.code == 206) {
-                total = parseContentRangeTotal(resp.header("Content-Range")) ?: -1L
-                mime = resp.header("Content-Type")?.substringBefore(';')?.trim()
-                if (nameFromServer) serverName = fileNameFromHeaders(resp, mime)
+        var tries = 0
+        while (true) {
+            val probe = probeClient.newCall(
+                LinkHeaders.apply(Request.Builder().url(url), url).header("Range", "bytes=0-0").build()
+            )
+            session.call = probe
+            try {
+                probe.execute().use { resp ->
+                    // 206 = the server serves parts; 200 = it ignored the Range header and sends the whole file
+                    if (resp.code == 206) metas[id]?.resumable = true
+                    else if (resp.code == 200) metas[id]?.resumable = false
+                    if (resp.code == 206) {
+                        total = parseContentRangeTotal(resp.header("Content-Range")) ?: -1L
+                        mime = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                        if (nameFromServer) serverName = fileNameFromHeaders(resp, mime)
+                    }
+                }
+                break
+            } catch (e: IOException) {
+                if (session.stop != null) throw CancellationException("stopped")
+                if (++tries >= PROBE_TRIES) throw e
+                delay(400)
             }
         }
         if (total < MULTI_MIN_BYTES) return false
@@ -481,40 +539,41 @@ class DownloadEngine(
         meta.mime = mime
         serverName?.let { meta.fileName = it }
 
-        // 2. Chunks + saved progress.
-        val chunk = (total / (CONNECTIONS * 4)).coerceIn(MIN_CHUNK, MAX_CHUNK)
-        val count = ((total + chunk - 1) / chunk).toInt()
-        val done = AtomicLongArray(count)
+        // 2. Pieces + saved progress.
         val data = mpartFile(id)
         val seg = segFile(id)
-        val saved = if (data.exists()) loadProgress(seg, total, chunk, count) else null
-        if (saved != null) {
-            for (i in 0 until count) done.set(i, saved[i])
-        } else {
+        val saved = if (data.exists()) loadPlan(seg, total) else null
+        val plan = saved ?: run {
             data.delete()
             seg.delete()
+            val count = (total / MIN_PIECE).toInt().coerceIn(1, CONNECTIONS)
+            val size = (total + count - 1) / count
+            Plan(total, (0 until count).map { i ->
+                val start = i * size
+                Seg(start, minOf(total, start + size), start)
+            }.filter { it.end > it.start })
         }
 
         val free = data.parentFile?.usableSpace ?: Long.MAX_VALUE
         // Room for the missing bytes plus the second copy made while saving.
-        if (free < (total - sumDone(done)) + roomForCopy(total) + MIN_FREE_SPACE) throw FatalDownloadException("Not enough storage space")
+        if (free < (total - plan.progress()) + roomForCopy(total) + MIN_FREE_SPACE) throw FatalDownloadException("Not enough storage space")
 
         // 3. Run the connections.
         try {
             RandomAccessFile(data, "rw").use { raf ->
                 if (raf.length() != total) raf.setLength(total)
-                runWorkers(id, url, session, total, chunk, done, raf.channel)
+                runWorkers(id, url, session, plan, raf.channel)
             }
-            if (sumDone(done) != total) throw IOException("Connection lost")
-            saveProgress(id, total, chunk, done) // so a pause while saving does not download anything again
+            if (plan.unfinished() != null) throw IOException("Connection lost")
+            saveProgress(id, plan) // so a pause while saving does not download anything again
         } catch (e: Throwable) {
             val refused = e is RangeRefusedException ||
                 (e is HttpStatusException && e.code in FALLBACK_CODES)
-            if (refused && sumDone(done) == 0L) {
+            if (refused && plan.progress() == 0L) {
                 deleteWork(id)
                 return false // this server does not like extra connections: use one
             }
-            saveProgress(id, total, chunk, done)
+            saveProgress(id, plan)
             throw e
         }
         return true
@@ -524,18 +583,13 @@ class DownloadEngine(
         id: Long,
         url: String,
         session: Session,
-        total: Long,
-        chunk: Long,
-        done: AtomicLongArray,
+        plan: Plan,
         channel: FileChannel
     ) {
         coroutineScope {
-            val count = done.length()
-            val next = AtomicInteger(0)
-
-            // Progress, speed and saving the chunk list every few seconds.
+            // Progress, speed and saving the piece list every few seconds.
             val ticker = launch {
-                var lastBytes = sumDone(done)
+                var lastBytes = plan.progress()
                 var lastTick = SystemClock.elapsedRealtime()
                 var lastSave = lastTick
                 var speed = 0L
@@ -545,48 +599,47 @@ class DownloadEngine(
                     val now = SystemClock.elapsedRealtime()
                     val dt = now - lastTick
                     if (dt <= 0) continue
-                    val bytes = sumDone(done)
-                    val instant = (bytes - lastBytes) * 1000 / dt
+                    val bytes = plan.progress()
+                    val instant = (bytes - lastBytes).coerceAtLeast(0L) * 1000 / dt
                     speed = if (speed == 0L) instant else (speed * 6 + instant * 4) / 10
                     lastTick = now
                     lastBytes = bytes
                     publish(id, DownloadState.DOWNLOADING, bytes, speed)
                     if (now - lastSave >= SAVE_EVERY_MS) {
-                        saveProgress(id, total, chunk, done)
+                        saveProgress(id, plan)
                         lastSave = now
                     }
                 }
             }
 
-            // Chunks given back by a connection the server refused (too many connections for this server).
-            val retry = ConcurrentLinkedQueue<Int>()
             val workers = (1..CONNECTIONS).map { number ->
                 async {
-                    // Connection 1 never gives up; the others quietly step back when the server says "too many".
+                    // Connection 1 never gives up; the others open one after another and step back quietly
+                    // when the server does not like them.
                     val canRetire = number > 1
+                    if (canRetire) delay((number - 1) * RAMP_MS)
                     while (true) {
-                        val index = retry.poll() ?: next.getAndIncrement()
-                        if (index >= count) break
-                        if (done.get(index) < chunkLength(total, chunk, index)) {
-                            try {
-                                fetchChunk(url, session, total, chunk, index, done, channel)
-                            } catch (e: HttpStatusException) {
-                                if (canRetire && e.code in FALLBACK_CODES) {
-                                    retry.add(index)
-                                    break
-                                }
-                                throw e
-                            }
+                        val piece = plan.take() ?: break
+                        try {
+                            fetchPiece(url, session, piece, channel)
+                        } catch (e: IOException) {
+                            plan.release(piece)
+                            if (canRetire && e !is FatalDownloadException) break
+                            throw e
                         }
                     }
                 }
             }
             try {
                 workers.awaitAll()
-                // Anything a stepped-back connection left behind is finished here.
-                for (i in 0 until count) {
-                    if (done.get(i) < chunkLength(total, chunk, i)) {
-                        fetchChunk(url, session, total, chunk, i, done, channel)
+                // A piece that a stepped-back connection gave back after the others had finished.
+                while (true) {
+                    val left = plan.take() ?: break
+                    try {
+                        fetchPiece(url, session, left, channel)
+                    } catch (e: IOException) {
+                        plan.release(left)
+                        throw e
                     }
                 }
             } finally {
@@ -595,28 +648,26 @@ class DownloadEngine(
         }
     }
 
-    /** Downloads one chunk with its own connection and writes it at the right place in the file. */
-    private suspend fun fetchChunk(
+    /**
+     * Streams one piece with a single long request and writes it at the right place in the file.
+     * Stops by itself when another connection has taken the second half of the piece.
+     */
+    private suspend fun fetchPiece(
         url: String,
         session: Session,
-        total: Long,
-        chunk: Long,
-        index: Int,
-        done: AtomicLongArray,
+        piece: Seg,
         channel: FileChannel
     ) {
-        val start = index * chunk
-        val length = chunkLength(total, chunk, index)
         val buffer = ByteArray(BUFFER_SIZE)
         var failures = 0
 
-        while (done.get(index) < length) {
+        while (piece.pos < piece.end) {
             coroutineContext.ensureActive()
             if (session.stop != null) throw CancellationException("stopped")
 
-            val before = done.get(index)
+            val before = piece.pos
             val request = LinkHeaders.apply(Request.Builder().url(url), url)
-                .header("Range", "bytes=${start + before}-${start + length - 1}")
+                .header("Range", "bytes=$before-${piece.end - 1}")
                 .build()
             val call = client.newCall(request)
             session.calls.add(call)
@@ -625,18 +676,27 @@ class DownloadEngine(
                     if (resp.code == 200) throw RangeRefusedException()
                     if (resp.code != 206) throw HttpStatusException(resp.code)
                     val input = (resp.body ?: throw IOException("Empty response from server")).byteStream()
-                    while (done.get(index) < length) {
+                    while (true) {
                         coroutineContext.ensureActive()
-                        val want = minOf(buffer.size.toLong(), length - done.get(index)).toInt()
+                        val pos = piece.pos
+                        val end = piece.end
+                        if (pos >= end) break
+                        val want = minOf(buffer.size.toLong(), end - pos).toInt()
                         val n = input.read(buffer, 0, want)
                         if (n == -1) break
-                        val bytes = ByteBuffer.wrap(buffer, 0, n)
-                        var position = start + done.get(index)
-                        while (bytes.hasRemaining()) position += channel.write(bytes, position)
-                        done.addAndGet(index, n.toLong())
+                        // the piece may have been shortened while this read was waiting
+                        val room = minOf(n.toLong(), piece.end - pos).toInt()
+                        if (room > 0) {
+                            val bytes = ByteBuffer.wrap(buffer, 0, room)
+                            var at = pos
+                            while (bytes.hasRemaining()) at += channel.write(bytes, at)
+                            piece.pos = pos + room
+                        }
+                        if (room < n) break
                     }
+                    if (piece.pos >= piece.end) call.cancel() // the rest of this response is not needed
                 }
-                if (done.get(index) == before) {
+                if (piece.pos < piece.end && piece.pos == before) {
                     // the server closed the connection without sending anything
                     if (++failures > MAX_CHUNK_FAILURES) throw IOException("Connection lost")
                     delay(500)
@@ -646,22 +706,17 @@ class DownloadEngine(
             } catch (e: IOException) {
                 if (e is HttpStatusException || e is RangeRefusedException || e is FatalDownloadException) throw e
                 if (session.stop != null) throw CancellationException("stopped")
+                if (piece.pos > before) failures = 0 // it did make progress before it broke
                 if (++failures > MAX_CHUNK_FAILURES) throw e
-                delay(1000)
+                delay(700) // stalled / dropped connection: open a fresh one for the rest of the piece
             } finally {
                 session.calls.remove(call)
             }
         }
     }
 
-    private fun saveProgress(id: Long, total: Long, chunk: Long, done: AtomicLongArray) {
-        val text = buildString {
-            append("1,").append(total).append(',').append(chunk).append('\n')
-            for (i in 0 until done.length()) {
-                if (i > 0) append(',')
-                append(done.get(i))
-            }
-        }
+    private fun saveProgress(id: Long, plan: Plan) {
+        val text = plan.snapshot()
         runCatching {
             val seg = segFile(id)
             val tmp = File(seg.parentFile, seg.name + ".tmp")
@@ -673,18 +728,29 @@ class DownloadEngine(
         }
     }
 
-    /** @return bytes done per chunk, or null when the file is missing / does not match this download. */
-    private fun loadProgress(seg: File, total: Long, chunk: Long, count: Int): LongArray? = runCatching {
+    /** @return the saved pieces, or null when the file is missing / does not match this download. */
+    private fun loadPlan(seg: File, expectedTotal: Long? = null): Plan? = runCatching {
         if (!seg.exists()) return@runCatching null
         val lines = seg.readLines()
         val head = lines[0].split(',')
-        if (head[0] != "1" || head[1].toLong() != total || head[2].toLong() != chunk) return@runCatching null
-        val values = lines[1].split(',').map { it.trim().toLong() }
-        if (values.size != count) return@runCatching null
-        for (i in 0 until count) {
-            if (values[i] < 0 || values[i] > chunkLength(total, chunk, i)) return@runCatching null
+        if (head[0] != "2") return@runCatching null
+        val total = head[1].trim().toLong()
+        if (expectedTotal != null && total != expectedTotal) return@runCatching null
+        val pieces = lines.drop(1).filter { it.isNotBlank() }.map {
+            val p = it.split(',')
+            Seg(p[0].trim().toLong(), p[1].trim().toLong(), p[2].trim().toLong())
         }
-        values.toLongArray()
+        if (pieces.isEmpty()) return@runCatching null
+        for (s in pieces) {
+            if (s.start < 0 || s.end > total || s.start >= s.end || s.pos < s.start || s.pos > s.end) return@runCatching null
+        }
+        var covered = 0L
+        for (s in pieces.sortedBy { it.start }) {
+            if (s.start > covered) return@runCatching null
+            covered = maxOf(covered, s.end)
+        }
+        if (covered != total) return@runCatching null
+        Plan(total, pieces)
     }.getOrNull()
 
     /** @return true = finished, false = part file was invalid and has been deleted (restart). */
@@ -977,21 +1043,15 @@ class DownloadEngine(
     companion object {
         private const val BUFFER_SIZE = 128 * 1024
         private const val SAVE_BUFFER_SIZE = 1024 * 1024      // bigger pieces = faster saving
-        private const val CONNECTIONS = 16                   // parallel connections per download
+        private const val CONNECTIONS = 12                   // parallel connections per download
         private const val MULTI_MIN_BYTES = 4L * 1024 * 1024 // smaller files use one connection
-        private const val MIN_CHUNK = 1L * 1024 * 1024
-        private const val MAX_CHUNK = 8L * 1024 * 1024
+        private const val MIN_PIECE = 1L * 1024 * 1024      // smallest first piece of a multi-connection download
+        private const val RAMP_MS = 150L                     // pause between opening the connections
+        private const val PROBE_TRIES = 3
         private const val MAX_CHUNK_FAILURES = 5
         private const val SAVE_EVERY_MS = 3_000L
         private val FALLBACK_CODES = setOf(403, 429, 503)
 
-        private fun chunkLength(total: Long, chunk: Long, index: Int): Long = minOf(chunk, total - index * chunk)
-
-        private fun sumDone(done: AtomicLongArray): Long {
-            var sum = 0L
-            for (i in 0 until done.length()) sum += done.get(i)
-            return sum
-        }
         private const val TICK_MS = 400L
         private const val QUEUE_HOLD_MS = 1000L
         private const val MIN_FREE_SPACE = 5L * 1024 * 1024
