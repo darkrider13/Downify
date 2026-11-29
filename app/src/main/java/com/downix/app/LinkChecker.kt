@@ -30,7 +30,7 @@ object LinkHeaders {
 
 enum class ProbeStatus { OK, WARN, FAIL }
 
-data class LinkProbe(val status: ProbeStatus, val message: String)
+data class LinkProbe(val status: ProbeStatus, val message: String, val resumable: Boolean? = null)
 
 /** The "Connect" button in the Add download dialog: asks the server for the first byte only. */
 object LinkChecker {
@@ -79,7 +79,7 @@ object LinkChecker {
             val resumable = code == 206 || resp.header("Accept-Ranges")?.contains("bytes", true) == true
             val size = if (total != null && total > 0) formatBytes(total) else "size unknown"
             val resume = if (resumable) "can resume" else "no resume"
-            return LinkProbe(ProbeStatus.OK, "Connected. $size, $resume.")
+            return LinkProbe(ProbeStatus.OK, "Connected. $size, $resume.", resumable)
         }
         val text = when (code) {
             401 -> "This link needs a login (HTTP 401)."

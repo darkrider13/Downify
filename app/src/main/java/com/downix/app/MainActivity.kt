@@ -1826,7 +1826,8 @@ private fun AddLinkDialog(
                     isChecking -> Text("Checking the link...", color = c.textSecondary, fontSize = 11.sp)
                     result != null -> {
                         val color = when (result.status) {
-                            ProbeStatus.OK -> c.green
+                            // Connected: whole line green if the server can resume, red if it can not.
+                            ProbeStatus.OK -> if (result.resumable == false) c.red else c.green
                             ProbeStatus.WARN -> c.paused
                             ProbeStatus.FAIL -> c.red
                         }
