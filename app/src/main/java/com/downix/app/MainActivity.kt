@@ -504,11 +504,15 @@ private fun MainScreen(
     var selected by remember { mutableStateOf(setOf<Long>()) }
     var confirmBulk by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+    // Cards that are playing their "going away" animation; the real delete runs when it ends.
+    var removing by remember { mutableStateOf(setOf<Long>()) }
+    val bulkScope = rememberCoroutineScope()
     val selecting = selected.isNotEmpty()
     LaunchedEffect(filter, query) { selected = emptySet() }
     LaunchedEffect(visible) {
         val ids = visible.map { it.id }.toSet()
         if (!ids.containsAll(selected)) selected = selected intersect ids
+        if (!ids.containsAll(removing)) removing = removing intersect ids
     }
     LaunchedEffect(selected) { if (selected.isEmpty()) confirmBulk = false }
     BackHandler(enabled = selecting) { selected = emptySet() }
@@ -697,12 +701,16 @@ private fun MainScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             items(visible, key = { it.id }, contentType = { "download" }) { item ->
+                                val leaving = item.id in removing
                                 DownloadCard(
-                                    modifier = Modifier.fadeAtListEdges(listState, item.id),
+                                    modifier = Modifier
+                                        .animateItemPlacement(tween(280, easing = FastOutSlowInEasing))
+                                        .fadeAtListEdges(listState, item.id),
                                     item = item,
                                     cardHeight = cardHeight,
-                                    selected = item.id in selected,
-                                    selectionMode = selecting,
+                                    selected = item.id in selected || leaving,
+                                    selectionMode = selecting || leaving,
+                                    removing = leaving,
                                     onPause = cardPause,
                                     onResume = cardResume,
                                     onRemove = cardRemove,
@@ -925,16 +933,29 @@ private fun MainScreen(
                 hasFinished = chosen.any { it.isCompleted },
                 onCancel = { confirmBulk = false },
                 onListOnly = {
-                    vm.removeMany(chosen.map { it.id })
-                    showToast(if (chosen.size == 1) "Removed from list" else "${chosen.size} removed from the list")
+                    val ids = chosen.map { it.id }
+                    showToast(if (ids.size == 1) "Removed from list" else "${ids.size} removed from the list")
+                    removing = removing + ids
                     selected = emptySet()
                     confirmBulk = false
+                    bulkScope.launch {
+                        delay(260) // let the cards finish fading out, then the rows really go and the rest glide up
+                        vm.removeMany(ids)
+                    }
                 },
                 onDeleteFiles = {
-                    showToast("${chosen.size} deleted")
-                    vm.deleteManyWithFiles(chosen.map { it.id }) { if (it != "${chosen.size} deleted") showToast(it) }
+                    val ids = chosen.map { it.id }
+                    showToast("${ids.size} deleted")
+                    removing = removing + ids
                     selected = emptySet()
                     confirmBulk = false
+                    bulkScope.launch {
+                        delay(260)
+                        vm.deleteManyWithFiles(ids) {
+                            removing = removing - ids.toSet()
+                            if (it != "${ids.size} deleted") showToast(it)
+                        }
+                    }
                 }
             )
         }
@@ -1328,6 +1349,7 @@ private fun DownloadCard(
     cardHeight: Dp,
     selected: Boolean,
     selectionMode: Boolean,
+    removing: Boolean = false,
     onPause: (Long) -> Unit,
     onResume: (Long) -> Unit,
     onRemove: (DownloadItem) -> Unit,
@@ -1343,16 +1365,32 @@ private fun DownloadCard(
     // 0 -> 1 while selection mode turns on: the checkbox slot grows, the box fades and scales in, all together
     val sel by animateFloatAsState(if (selectionMode) 1f else 0f, tween(240, easing = FastOutSlowInEasing), label = "selectMode")
     val borderAlpha by animateFloatAsState(if (selected) 0.9f else 0f, tween(200, easing = FastOutSlowInEasing), label = "selectBorder")
+    // Selected card sinks a little (springy), gets a soft tint; a deleted card slides out, shrinks and fades.
+    val selScale by animateFloatAsState(
+        if (selected && !removing) 0.975f else 1f,
+        spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
+        label = "selectScale"
+    )
+    val tint by animateFloatAsState(if (selected) 1f else 0f, tween(220, easing = FastOutSlowInEasing), label = "selectTint")
+    val gone by animateFloatAsState(if (removing) 1f else 0f, tween(240, easing = CubicBezierEasing(0.4f, 0f, 1f, 1f)), label = "cardGone")
     Column(
         modifier
             .fillMaxWidth()
             .height(cardHeight)
+            .graphicsLayer {
+                val k = selScale * (1f - 0.08f * gone)
+                scaleX = k
+                scaleY = k
+                translationX = size.width * 0.18f * gone
+                alpha = 1f - gone
+            }
             .pressable(
                 pressedScale = 1f, // no press animation on a card at all: nothing may move when a finger starts a scroll
                 onLongClick = { onLongPress(item.id) },
-                onClick = { if (selectionMode) onToggleSelect(item.id) else onDetails(item.id) }
+                onClick = { if (removing) Unit else if (selectionMode) onToggleSelect(item.id) else onDetails(item.id) }
             )
             .glass(cardShape)
+            .drawBehind { if (tint > 0.01f) drawRect(c.text.copy(alpha = 0.07f * tint)) }
             .then(if (borderAlpha > 0.01f) Modifier.border(1.5.dp, c.text.copy(alpha = borderAlpha), cardShape) else Modifier)
             .padding(start = 12.dp, top = 12.dp, end = 8.dp, bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)

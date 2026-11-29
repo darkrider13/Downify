@@ -48,6 +48,7 @@ import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -100,33 +101,62 @@ fun applyListTools(items: List<DownloadItem>, filter: DownloadFilter, query: Str
     }
 }
 
-/** Filter chips with counts ("All 3"). Search lives in the header now. */
+/** Filter chips with counts ("All 3"). The white pill slides from tab to tab. Search lives in the header now. */
 @Composable
 internal fun FilterBar(
     items: List<DownloadItem>,
     filter: DownloadFilter,
     onFilter: (DownloadFilter) -> Unit
 ) {
+    val options = DownloadFilter.values()
+    val gap = 6.dp
+    val shape = RoundedCornerShape(16.dp)
     // The four pills share the whole row equally: no empty space on the right.
-    Row(
+    androidx.compose.foundation.layout.BoxWithConstraints(
         Modifier
             .fillMaxWidth()
-            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)
     ) {
-        DownloadFilter.values().forEach { option ->
-            FilterPill(
-                label = option.label,
-                count = items.count { option.matches(it) },
-                selected = option == filter,
-                onClick = { onFilter(option) },
-                modifier = Modifier.weight(1f)
-            )
+        val pillWidth = (maxWidth - gap * (options.size - 1)) / options.size
+        // one spring-driven number (0..3) moves the white pill; it is read only while drawing, so no recomposition
+        val pos = androidx.compose.animation.core.animateFloatAsState(
+            targetValue = filter.ordinal.toFloat(),
+            animationSpec = androidx.compose.animation.core.spring(
+                dampingRatio = 0.8f,
+                stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+            ),
+            label = "filterPos"
+        )
+        // layer 1: glass backgrounds
+        Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+            options.forEach { _ ->
+                Box(Modifier.width(pillWidth).height(32.dp).glass(shape))
+            }
+        }
+        // layer 2: the sliding white pill
+        Box(
+            Modifier
+                .width(pillWidth)
+                .height(32.dp)
+                .graphicsLayer { translationX = pos.value * (pillWidth + gap).toPx() }
+                .selectedSurface(shape)
+        )
+        // layer 3: texts and taps
+        Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+            options.forEach { option ->
+                FilterPill(
+                    label = option.label,
+                    count = items.count { option.matches(it) },
+                    selected = option == filter,
+                    onClick = { onFilter(option) },
+                    modifier = Modifier.width(pillWidth)
+                )
+            }
         }
     }
 }
 
-/** 32 dp chip, radius 16. Selected = white with bold text, others = glass. */
+/** 32 dp tap area, radius 16. Only text here: the white pill behind it is drawn by FilterBar. */
 @Composable
 private fun FilterPill(
     label: String,
@@ -136,19 +166,22 @@ private fun FilterPill(
     modifier: Modifier = Modifier
 ) {
     val c = Downix.colors
-    val shape = RoundedCornerShape(16.dp)
     val text = "$label $count"
+    val textColor = androidx.compose.animation.animateColorAsState(
+        if (selected) c.onSelected else c.textSecondary,
+        androidx.compose.animation.core.tween(220, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+        label = "filterText"
+    )
     Box(
         modifier
             .height(32.dp)
-            .pressable(onClick = onClick)
-            .then(if (selected) Modifier.selectedSurface(shape) else Modifier.glass(shape))
+            .pressable(pressedScale = 0.96f, onClick = onClick)
             .padding(horizontal = 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text,
-            color = if (selected) c.onSelected else c.textSecondary,
+            color = textColor.value,
             fontSize = if (text.length > 12) 11.sp else 12.sp, // e.g. "Completed 100" still fits
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
