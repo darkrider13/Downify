@@ -432,9 +432,6 @@ private fun MainScreen(
     LaunchedEffect(searchOpen) {
         searchProgress.animateTo(if (searchOpen) 1f else 0f, tween(220, easing = FastOutSlowInEasing))
     }
-    // Height of the list area when the search box is closed. Saved only when the glide is settled, so the
-    // cards never change size while it moves.
-    var listAreaPx by remember { mutableStateOf(0) }
     var query by rememberSaveable { mutableStateOf("") }
     var detailsId by remember { mutableStateOf<Long?>(null) }
     var confirmDeleteFile by remember { mutableStateOf<DownloadItem?>(null) }
@@ -648,17 +645,7 @@ private fun MainScreen(
                         .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
                 )
             }
-            Box(
-                Modifier.weight(1f).fillMaxWidth().layout { measurable, constraints ->
-                    val p = searchProgress.value
-                    if (p == 0f || p == 1f) {
-                        val closedH = constraints.maxHeight + if (p == 1f) searchBoxPx.toInt() else 0
-                        if (closedH != listAreaPx) listAreaPx = closedH
-                    }
-                    val placeable = measurable.measure(constraints)
-                    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
-                }
-            ) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
                 if (!listLoaded) {
                     // still reading the list: show nothing for a moment
                 } else if (downloads.isEmpty()) {
@@ -669,12 +656,18 @@ private fun MainScreen(
                     // The first screen still shows exactly 5 equal cards above the + button area, but the list
                     // itself now fills the whole space and scrolls freely (normal fling, no snapping). Cards glide
                     // under the bottom fade; the last card can scroll fully above the + button.
-                    if (listAreaPx > 0) Box(Modifier.fillMaxSize()) {
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
                         val density = LocalDensity.current
                         val gapPx = with(density) { 10.dp.roundToPx() }
                         val reservePx = with(density) { 100.dp.roundToPx() }
                         // the card size does not depend on the search box: opening it never resizes the cards
-                        val areaPx = (listAreaPx - reservePx).coerceAtLeast(0)
+                        // The list area as it is with the search box closed. It is known in the very first frame (so the
+                        // cards never pop in late) and is kept steady while the search box glides: a tiny change
+                        // (rounding) or the glide itself never resizes the cards.
+                        val liveClosed = constraints.maxHeight + (searchBoxPx * searchProgress.value).roundToInt()
+                        val steady = remember { intArrayOf(0) }
+                        if (steady[0] == 0 || abs(liveClosed - steady[0]) > 3) steady[0] = liveClosed
+                        val areaPx = (steady[0] - reservePx).coerceAtLeast(0)
                         val minCardPx = with(density) { 96.dp.roundToPx() }
                         val cardPx = ((areaPx - gapPx * 4) / 5).coerceAtLeast(minCardPx)
                         val cardHeight = with(density) { cardPx.toDp() }
@@ -774,7 +767,13 @@ private fun MainScreen(
 
         // Start-up: until the list is read from the database the screen stays one plain solid colour
         // (same as the launch splash), so there is no half-drawn background flash. Then everything shows at once.
-        if (!listLoaded) {
+        // The plain cover fades away softly (0.18 s) instead of vanishing in one frame, so the first frames of
+        // the list (cards settling into place) are never seen as a jerk.
+        AnimatedVisibility(
+            visible = !listLoaded,
+            enter = EnterTransition.None,
+            exit = fadeOut(tween(180, easing = FastOutSlowInEasing))
+        ) {
             Box(Modifier.fillMaxSize().background(Downix.colors.background))
         }
     }
