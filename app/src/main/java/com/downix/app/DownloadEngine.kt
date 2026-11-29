@@ -51,6 +51,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLongArray
@@ -557,19 +558,37 @@ class DownloadEngine(
                 }
             }
 
-            val workers = (1..CONNECTIONS).map {
+            // Chunks given back by a connection the server refused (too many connections for this server).
+            val retry = ConcurrentLinkedQueue<Int>()
+            val workers = (1..CONNECTIONS).map { number ->
                 async {
+                    // Connection 1 never gives up; the others quietly step back when the server says "too many".
+                    val canRetire = number > 1
                     while (true) {
-                        val index = next.getAndIncrement()
+                        val index = retry.poll() ?: next.getAndIncrement()
                         if (index >= count) break
                         if (done.get(index) < chunkLength(total, chunk, index)) {
-                            fetchChunk(url, session, total, chunk, index, done, channel)
+                            try {
+                                fetchChunk(url, session, total, chunk, index, done, channel)
+                            } catch (e: HttpStatusException) {
+                                if (canRetire && e.code in FALLBACK_CODES) {
+                                    retry.add(index)
+                                    break
+                                }
+                                throw e
+                            }
                         }
                     }
                 }
             }
             try {
                 workers.awaitAll()
+                // Anything a stepped-back connection left behind is finished here.
+                for (i in 0 until count) {
+                    if (done.get(i) < chunkLength(total, chunk, i)) {
+                        fetchChunk(url, session, total, chunk, i, done, channel)
+                    }
+                }
             } finally {
                 ticker.cancel()
             }
@@ -958,10 +977,10 @@ class DownloadEngine(
     companion object {
         private const val BUFFER_SIZE = 128 * 1024
         private const val SAVE_BUFFER_SIZE = 1024 * 1024      // bigger pieces = faster saving
-        private const val CONNECTIONS = 8                    // parallel connections per download
+        private const val CONNECTIONS = 16                   // parallel connections per download
         private const val MULTI_MIN_BYTES = 4L * 1024 * 1024 // smaller files use one connection
-        private const val MIN_CHUNK = 2L * 1024 * 1024
-        private const val MAX_CHUNK = 16L * 1024 * 1024
+        private const val MIN_CHUNK = 1L * 1024 * 1024
+        private const val MAX_CHUNK = 8L * 1024 * 1024
         private const val MAX_CHUNK_FAILURES = 5
         private const val SAVE_EVERY_MS = 3_000L
         private val FALLBACK_CODES = setOf(403, 429, 503)
