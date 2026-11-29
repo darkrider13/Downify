@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Double chevron, dark, on top of the gradient background -->
+<!-- Single download arrow, dark, centred in the adaptive-icon safe zone (leaves a wide margin on every side) -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
     <path
-        android:pathData="M36,35.75 L54,52.25 L72,35.75 M36,55.75 L54,72.25 L72,55.75"
+        android:pathData="M54,37.75 L54,70.25 M42.25,58.5 L54,70.25 L65.75,58.5"
         android:strokeColor="#FF0A0F1A"
-        android:strokeWidth="9"
+        android:strokeWidth="9.5"
         android:strokeLineCap="round"
         android:strokeLineJoin="round" />
 </vector>
