@@ -86,6 +86,7 @@ Most Android download managers are either bloated with ads or too bare to trust 
 - **Instant background blur** behind every popup (Android 12 and above).
 - **Edge-fading list.** Cards fade and shrink slightly as they leave the screen.
 - **Smart + button.** It fades away while you scroll, returns only at the very top, and never hides while its menu is open.
+- **Sharp launch splash.** The app icon on the start-up screen is a 1152 px HD image, crisp on every screen (Android 12 and above use the system splash, older versions use the launch window).
 - Large touch targets and consistent red, white and green button rules.
 
 </td>
@@ -217,6 +218,10 @@ Downix/
 │   ├── UpdateManager.kt        In-app update checker and installer
 │   ├── UpdateUi.kt             Update popup and Settings row
 │   └── DeveloperCredit.kt      Developer credit shown in Settings
+├── app/src/main/res/
+│   ├── drawable-nodpi/ic_splash_hd.png   HD splash icon (1152 px)
+│   ├── drawable/splash_background.xml    Launch window for Android 11 and older
+│   └── values-v31/themes.xml             System splash for Android 12 and above
 ├── branding/                   App icon source (SVG) and 512 px PNG
 └── .github/workflows/          Automatic build and release
 ```
