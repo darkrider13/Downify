@@ -3,12 +3,9 @@
     <style name="Theme.Downix" parent="android:Theme.Material.NoActionBar">
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
-        <item name="android:windowBackground">@android:color/black</item>
+        <!-- Launch window (Android 11 and older): black with the app icon in the middle -->
+        <item name="android:windowBackground">@drawable/splash_background</item>
         <item name="android:windowLightStatusBar">false</item>
-        <!-- Launch splash (Android 12+): app icon on black -->
-        <item name="android:windowSplashScreenBackground">@android:color/black</item>
-        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_icon</item>
-        <item name="android:windowSplashScreenIconBackgroundColor">@android:color/transparent</item>
         <!-- popups (dialog windows) open with no system pop / fade animation -->
         <item name="android:windowAnimationStyle">@null</item>
     </style>
