@@ -80,7 +80,8 @@ data class DownloadUpdate(
     val peers: Int = 0,                // torrents only: connected peers
     val seeds: Int = 0,                // torrents only: connected seeds
     val peerTotal: Int = 0,            // torrents only: peers known in the swarm (connected + not connected)
-    val folderRef: String? = null      // torrents only, set when COMPLETED: folder of a multi-file torrent
+    val folderRef: String? = null,     // torrents only, set when COMPLETED: folder of a multi-file torrent
+    val resumable: Boolean? = null     // links only: can the server continue a half file? null = not known (yet)
 ) {
     val hasKnownSize: Boolean get() = totalBytes > 0
     val progress: Float
@@ -176,7 +177,8 @@ class DownloadEngine(
     private class Meta(
         @Volatile var fileName: String,
         @Volatile var total: Long,
-        @Volatile var mime: String? = null
+        @Volatile var mime: String? = null,
+        @Volatile var resumable: Boolean? = null
     )
 
     private val appContext = context.applicationContext
@@ -456,6 +458,9 @@ class DownloadEngine(
         var mime: String? = null
         var serverName: String? = null
         probe.execute().use { resp ->
+            // 206 = the server serves parts; 200 = it ignored the Range header and sends the whole file
+            if (resp.code == 206) metas[id]?.resumable = true
+            else if (resp.code == 200) metas[id]?.resumable = false
             if (resp.code == 206) {
                 total = parseContentRangeTotal(resp.header("Content-Range")) ?: -1L
                 mime = resp.header("Content-Type")?.substringBefore(';')?.trim()
@@ -688,6 +693,14 @@ class DownloadEngine(
         meta.total = total
         meta.mime = resp.header("Content-Type")?.substringBefore(';')?.trim()
         if (nameFromServer) meta.fileName = fileNameFromHeaders(resp, meta.mime)
+        val ranges = resp.header("Accept-Ranges")
+        meta.resumable = when {
+            resp.code == 206 -> true
+            existing > 0 -> false // asked for the rest of the file, got the whole file
+            ranges?.contains("none", true) == true -> false
+            ranges?.contains("bytes", true) == true -> true
+            else -> meta.resumable // not told: keep what the first probe found (or unknown)
+        }
 
         if (total > 0) {
             val free = part.parentFile?.usableSpace ?: Long.MAX_VALUE
@@ -769,7 +782,8 @@ class DownloadEngine(
                 speedBytesPerSec = speed,
                 savedUri = savedUri,
                 error = error,
-                savingPercent = savingPercent
+                savingPercent = savingPercent,
+                resumable = meta?.resumable
             )
         )
     }

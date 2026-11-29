@@ -50,7 +50,8 @@ data class DownloadEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val kind: String = DownloadKind.HTTP.name,
     val infoHash: String? = null, // torrents only: lets us spot the same torrent added twice
-    val folderRef: String? = null // multi-file torrents: where their own folder is (see TorrentEngine.FOLDER_*)
+    val folderRef: String? = null, // multi-file torrents: where their own folder is (see TorrentEngine.FOLDER_*)
+    val resumable: Boolean? = null // links: can the server continue a half file? null = not known yet
 )
 
 @Dao
@@ -92,6 +93,9 @@ interface DownloadDao {
         folderRef: String?
     )
 
+    @Query("UPDATE downloads SET resumable = :resumable WHERE id = :id")
+    suspend fun setResumable(id: Long, resumable: Boolean)
+
     @Query("DELETE FROM downloads WHERE id = :id")
     suspend fun deleteById(id: Long)
 
@@ -131,7 +135,14 @@ private val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
-@Database(entities = [DownloadEntity::class], version = 3, exportSchema = false)
+/** Version 4: remember if a link can be resumed (a pause on a link that can not loses its progress). */
+private val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE downloads ADD COLUMN resumable INTEGER")
+    }
+}
+
+@Database(entities = [DownloadEntity::class], version = 4, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun downloadDao(): DownloadDao
 
@@ -144,7 +155,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "downix.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
             }
     }
 }
@@ -172,7 +183,8 @@ data class DownloadItem(
     val peerTotal: Int = 0,      // torrents: peers known in the swarm (live only)
     val infoHash: String? = null,   // torrents: the hash that identifies the torrent
     val folderRef: String? = null,  // multi-file torrents: their folder
-    val seeding: SeedStats? = null  // finished torrent that is still being shared (live only)
+    val seeding: SeedStats? = null, // finished torrent that is still being shared (live only)
+    val resumable: Boolean? = null  // links: false = the server can not resume, pause loses progress; null = unknown
 ) {
     val isTorrent: Boolean get() = kind == DownloadKind.TORRENT
     /** A finished torrent with several files: Open shows its folder, Delete removes the whole folder. */
@@ -214,7 +226,8 @@ private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null
             peerTotal = live.peerTotal,
             infoHash = infoHash,
             folderRef = folderRef,
-            seeding = seed
+            seeding = seed,
+            resumable = live.resumable ?: resumable
         )
     } else {
         DownloadItem(
@@ -231,7 +244,8 @@ private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null
             kind = itemKind,
             infoHash = infoHash,
             folderRef = folderRef,
-            seeding = seed
+            seeding = seed,
+            resumable = resumable
         )
     }
 }
@@ -271,6 +285,7 @@ class DownloadRepository private constructor(context: Context) {
 
     private val live = MutableStateFlow<Map<Long, DownloadUpdate>>(emptyMap())
     private val lastState = HashMap<Long, DownloadState>() // touched only by the collector coroutine
+    private val savedResumable = HashMap<Long, Boolean>() // last "can resume" value written to the database
     // Most bytes seen while downloading, and when they were last saved. A pause / retry that reports less
     // (e.g. 0) must never make the list show 0%: it keeps the progress that was really reached.
     private val bestBytes = HashMap<Long, Long>() // touched only by the collector coroutine
@@ -580,6 +595,13 @@ class DownloadRepository private constructor(context: Context) {
     /* ------------------------- engine -> database ------------------------- */
 
     private suspend fun onUpdate(u: DownloadUpdate) {
+        // The engine learns from the server whether it can resume; keep that answer in the database.
+        u.resumable?.let { r ->
+            if (savedResumable[u.id] != r) {
+                savedResumable[u.id] = r
+                dao.setResumable(u.id, r)
+            }
+        }
         when (u.state) {
             DownloadState.DOWNLOADING -> {
                 // savingPercent 0: keep the final size in the database, resume needs it if the app is closed now
@@ -597,6 +619,7 @@ class DownloadRepository private constructor(context: Context) {
 
             DownloadState.CANCELED -> {
                 lastState.remove(u.id)
+                savedResumable.remove(u.id)
                 bestBytes.remove(u.id)
                 lastSavedAt.remove(u.id)
                 dao.deleteById(u.id)
