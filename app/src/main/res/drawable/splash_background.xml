@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Launch window for Android 11 and older (Android 12+ uses the system splash with ic_splash_hd):
-     black + centred HD icon (1152 px PNG, scaled down smoothly = sharp on every screen) -->
+<!-- Launch window for Android 11 and older (Android 12+ uses the system splash with ic_splash_sharp):
+     black + centred HD icon (one PNG per screen density, so Android never has to resize it (clean edges)) -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:drawable="@android:color/black" />
     <item
@@ -8,7 +8,7 @@
         android:height="288dp"
         android:gravity="center">
         <bitmap
-            android:src="@drawable/ic_splash_hd"
+            android:src="@drawable/ic_splash_sharp"
             android:gravity="fill"
             android:filter="true"
             android:antialias="true" />
