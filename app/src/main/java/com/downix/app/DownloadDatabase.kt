@@ -202,6 +202,9 @@ data class DownloadItem(
     val canPause: Boolean get() = isActive
     val canResume: Boolean get() = state == DownloadState.PAUSED || state == DownloadState.FAILED
     val isCompleted: Boolean get() = state == DownloadState.COMPLETED
+    /** Finished in any way (done, failed, cancelled): these are what "Clear finished downloads" removes. */
+    val isClearable: Boolean
+        get() = state == DownloadState.COMPLETED || state == DownloadState.FAILED || state == DownloadState.CANCELED
 }
 
 private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null): DownloadItem {

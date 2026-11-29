@@ -622,7 +622,8 @@ private fun MainScreen(
                     val risky = downloads.filter { it.isActive && it.resumable == false }
                     if (risky.isEmpty()) vm.pauseAll() else confirmPauseAll = risky
                 },
-                onClearFinished = { confirmClear = true },
+                // Nothing finished / failed / cancelled in the list = nothing to clear = no popup.
+                onClearFinished = { if (downloads.any { it.isClearable }) confirmClear = true },
                 onSettings = { showSettings = true },
                 updatePending = updateState is UpdateState.Available ||
                     updateState is UpdateState.Downloading ||
@@ -1137,7 +1138,7 @@ private fun NormalHeader(
             description = "Clear finished downloads",
             tint = c.red,
             onClick = onClearFinished,
-            enabled = downloads.isNotEmpty()
+            enabled = downloads.any { it.isClearable }
         )
         Box {
             PlainIconButton(
