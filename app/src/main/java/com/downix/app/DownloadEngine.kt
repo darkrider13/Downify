@@ -34,6 +34,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Protocol
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -197,6 +199,10 @@ class DownloadEngine(
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
+        // HTTP/2 would squeeze every "connection" into ONE TCP connection, and servers that limit speed per
+        // connection then limit the whole download. HTTP/1.1 = every chunk gets its own real TCP connection.
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
         .build()
 
     private val _updates = MutableSharedFlow<DownloadUpdate>(
@@ -950,9 +956,9 @@ class DownloadEngine(
     /* -------------------------- helpers -------------------------- */
 
     companion object {
-        private const val BUFFER_SIZE = 64 * 1024
+        private const val BUFFER_SIZE = 128 * 1024
         private const val SAVE_BUFFER_SIZE = 1024 * 1024      // bigger pieces = faster saving
-        private const val CONNECTIONS = 6                    // parallel connections per download
+        private const val CONNECTIONS = 8                    // parallel connections per download
         private const val MULTI_MIN_BYTES = 4L * 1024 * 1024 // smaller files use one connection
         private const val MIN_CHUNK = 2L * 1024 * 1024
         private const val MAX_CHUNK = 16L * 1024 * 1024
