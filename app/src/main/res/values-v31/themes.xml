@@ -7,7 +7,7 @@
         <item name="android:windowLightStatusBar">false</item>
         <!-- Launch splash (Android 12+): HD app icon on black -->
         <item name="android:windowSplashScreenBackground">@android:color/black</item>
-        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_hd</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_sharp</item>
         <item name="android:windowSplashScreenIconBackgroundColor">@android:color/transparent</item>
         <!-- popups (dialog windows) open with no system pop / fade animation -->
         <item name="android:windowAnimationStyle">@null</item>
