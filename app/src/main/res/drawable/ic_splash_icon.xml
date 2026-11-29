@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launch splash: the app icon (gradient tile + arrow) on the black window background.
+     288dp canvas; the tile (136dp) sits fully inside the 192dp circle Android 12+ allows. Vector = sharp on every screen. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="288dp"
+    android:height="288dp"
+    android:viewportWidth="288"
+    android:viewportHeight="288">
+    <path android:pathData="M110,76 H178 A34,34 0 0 1 212,110 V178 A34,34 0 0 1 178,212 H110 A34,34 0 0 1 76,178 V110 A34,34 0 0 1 110,76 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="84"
+                android:startY="84"
+                android:endX="204"
+                android:endY="204">
+                <item android:offset="0" android:color="#FF3B6BFF" />
+                <item android:offset="0.5" android:color="#FF28B6C8" />
+                <item android:offset="1" android:color="#FF3DDC84" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:pathData="M144,113.3 L144,174.7 M121.8,152.5 L144,174.7 L166.2,152.5"
+        android:strokeColor="#FF0A0F1A"
+        android:strokeWidth="17.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
