@@ -1,5 +1,6 @@
 package com.downix.app
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -28,6 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,12 +40,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -66,15 +71,59 @@ internal fun MagnetDialog(
     var text by remember { mutableStateOf(initial) }
     var showError by remember { mutableStateOf(false) }
     var duplicate by remember { mutableStateOf<DownloadItem?>(null) }
+    var checking by remember { mutableStateOf(false) }
+    var checked by remember { mutableStateOf(false) } // the link was checked and is fine: Download is ready
+    val checkJob = remember { arrayOfNulls<Job>(1) }
+    val hideKeyboard = remember { arrayOf<() -> Unit>({}) } // filled from inside the popup window (see below)
 
-    LaunchedEffect(Unit) {
-        if (initial.isBlank()) {
-            delay(300) // after the popup has finished opening, so the keyboard does not make it jump
-            runCatching { focus.requestFocus() }
+    val valid = TorrentEngine.normalizeMagnet(text) != null
+
+    /** Same "Connecting" step as the Add link popup: checks the magnet link and the list, stays visible 1.5 s. */
+    fun connect() {
+        val magnet = TorrentEngine.normalizeMagnet(text)
+        if (magnet == null) {
+            showError = true
+            return
+        }
+        hideKeyboard[0]()
+        val value = text
+        checked = false
+        duplicate = null
+        checking = true
+        checkJob[0]?.cancel()
+        checkJob[0] = scope.launch {
+            val startedAt = SystemClock.elapsedRealtime()
+            val existing = onFindDuplicate(magnet)
+            val remaining = CHECK_MIN_MS - (SystemClock.elapsedRealtime() - startedAt)
+            if (remaining > 0) delay(remaining)
+            checking = false
+            // Ignore the answer if the link was edited while checking.
+            if (value == text) {
+                duplicate = existing
+                checked = true
+            }
         }
     }
 
-    val valid = TorrentEngine.normalizeMagnet(text) != null
+    /** Any change of the link throws away an old / running check. */
+    fun resetCheck() {
+        checkJob[0]?.cancel()
+        checking = false
+        checked = false
+        showError = false
+        duplicate = null
+    }
+
+    /** A pasted (or prefilled) magnet link connects by itself, no tap on Connect needed. */
+    fun autoConnect() {
+        if (TorrentEngine.normalizeMagnet(text) != null) connect()
+    }
+
+    LaunchedEffect(Unit) {
+        delay(300) // after the popup has finished opening, so the keyboard does not make it jump
+        // Opened with a magnet link already in the box (clipboard, shared / opened from another app): connect at once.
+        if (valid) autoConnect() else if (initial.isBlank()) runCatching { focus.requestFocus() }
+    }
 
     fun submit(skipDuplicateCheck: Boolean = false) {
         val magnet = TorrentEngine.normalizeMagnet(text)
@@ -94,18 +143,30 @@ internal fun MagnetDialog(
 
     GlassCenterDialog(onDismiss = onDismiss, title = "Add torrent") {
         val c = Downix.colors
+        val dialogView = LocalView.current
+        val dialogFocus = LocalFocusManager.current
+        SideEffect {
+            hideKeyboard[0] = {
+                dialogFocus.clearFocus(force = true)
+                (dialogView.context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+                    as android.view.inputmethod.InputMethodManager)
+                    .hideSoftInputFromWindow(dialogView.windowToken, 0)
+            }
+        }
         GlassField(
             value = text,
-            onValueChange = {
-                text = it
-                showError = false
-                duplicate = null
+            onValueChange = { new ->
+                val pasted = new.length - text.length >= PASTE_MIN_CHARS
+                // A whole message pasted: keep only the magnet link inside it.
+                text = if (pasted && TorrentEngine.normalizeMagnet(new) == null) TorrentEngine.extractMagnet(new) ?: new else new
+                resetCheck()
+                if (pasted) autoConnect()
             },
             placeholder = "Magnet link",
             isError = showError,
             focusRequester = focus,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
-            keyboardActions = KeyboardActions(onGo = { submit() }),
+            keyboardActions = KeyboardActions(onGo = { if (checked) submit(skipDuplicateCheck = duplicate != null) else connect() }),
             trailing = {
                 // Empty box: paste button. As soon as there is text: one tap clears the box.
                 AnimatedContent(
@@ -124,13 +185,14 @@ internal fun MagnetDialog(
                                 if (hasText) {
                                     text = ""
                                     runCatching { focus.requestFocus() }
+                                    resetCheck()
                                 } else {
                                     clipboard.getText()?.text?.let {
                                         text = TorrentEngine.extractMagnet(it) ?: it.trim()
                                     }
+                                    resetCheck()
+                                    autoConnect() // pasted: connect by itself
                                 }
-                                showError = false
-                                duplicate = null
                             },
                         contentAlignment = Alignment.Center
                     ) {
@@ -171,11 +233,13 @@ internal fun MagnetDialog(
         Spacer(Modifier.height(12.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             val message = when {
-                valid -> "Magnet link looks good. Name and size appear once the download starts."
+                checking -> "Checking the link..."
+                checked -> "Magnet link looks good. Name and size appear once the download starts."
+                valid -> "Tap Connect to check the link first."
                 text.isBlank() -> "Paste a magnet link to download a torrent."
                 else -> "Keep typing or paste a full magnet link."
             }
-            Text(message, color = if (valid) c.green else c.textSecondary, fontSize = 11.sp)
+            Text(message, color = if (checked) c.green else c.textSecondary, fontSize = 11.sp)
         }
 
         Spacer(Modifier.height(12.dp))
@@ -184,11 +248,29 @@ internal fun MagnetDialog(
         Spacer(Modifier.height(16.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             PillButton("Cancel", onClick = onDismiss, outlineRed = true, modifier = Modifier.weight(1f))
-            PillButton(
-                if (duplicate != null) "Download again" else "Download",
-                onClick = { if (duplicate != null) submit(skipDuplicateCheck = true) else submit() },
-                green = true,
-                enabled = valid,
+            val actionMode = when {
+                checking -> ActionMode.CHECKING
+                checked -> ActionMode.READY
+                else -> ActionMode.CONNECT
+            }
+            MorphActionButton(
+                mode = actionMode,
+                label = when (actionMode) {
+                    ActionMode.CHECKING -> "Connecting"
+                    ActionMode.READY -> if (duplicate != null) "Download again" else "Download"
+                    ActionMode.CONNECT -> "Connect"
+                },
+                enabled = when (actionMode) {
+                    ActionMode.CHECKING -> false
+                    ActionMode.READY -> true
+                    ActionMode.CONNECT -> valid
+                },
+                onClick = {
+                    when (actionMode) {
+                        ActionMode.READY -> if (duplicate != null) submit(skipDuplicateCheck = true) else submit()
+                        else -> connect()
+                    }
+                },
                 modifier = Modifier.weight(1f)
             )
         }

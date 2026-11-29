@@ -188,6 +188,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -262,6 +263,12 @@ class MainActivity : ComponentActivity() {
 
 private fun extractLink(text: String?): String? =
     text?.let { Regex("https?://\\S+", RegexOption.IGNORE_CASE).find(it)?.value }
+
+/** A box that suddenly gets this many more characters in one change was pasted (button, long-press, keyboard clip). */
+internal const val PASTE_MIN_CHARS = 6
+
+/** The loading state of Connect stays visible at least this long, then the result appears. */
+internal const val CHECK_MIN_MS = 1500L
 
 /* ------------------------------------------------------------------ */
 /*  ViewModel                                                          */
@@ -489,6 +496,8 @@ private fun MainScreen(
     var addInitial by remember { mutableStateOf("") }
     var confirmCancel by remember { mutableStateOf<DownloadItem?>(null) }
     var confirmRetry by remember { mutableStateOf<DownloadItem?>(null) }
+    var confirmPause by remember { mutableStateOf<DownloadItem?>(null) }
+    var confirmPauseAll by remember { mutableStateOf<List<DownloadItem>?>(null) }
     var confirmRemove by remember { mutableStateOf<DownloadItem?>(null) }
 
     // Multi-select: long press a card to start, tap cards to add / remove, then delete them together.
@@ -520,7 +529,14 @@ private fun MainScreen(
     // is recomposed.
     val latestRequestRemove by rememberUpdatedState(requestRemove)
     val latestShowToast by rememberUpdatedState(showToast)
-    val cardPause = remember<(Long) -> Unit>(vm) { { id -> vm.pause(id) } }
+    val latestDownloads by rememberUpdatedState(downloads)
+    // A link whose server can not resume loses its progress on pause: ask first (everything else pauses at once).
+    val cardPause = remember<(Long) -> Unit>(vm) {
+        { id ->
+            val item = latestDownloads.firstOrNull { it.id == id }
+            if (item != null && item.resumable == false) confirmPause = item else vm.pause(id)
+        }
+    }
     val cardResume = remember<(Long) -> Unit>(vm) { { id -> vm.resume(id) } }
     val cardRemove = remember<(DownloadItem) -> Unit> { { item -> latestRequestRemove(item) } }
     // Retry = download the same link again from the start. A finished file (or a download that already has data)
@@ -587,7 +603,7 @@ private fun MainScreen(
     // popup window to register itself). It goes away in the same frame the popup closes.
     val popupOpen = showAdd || showMagnet || filesDialogId != null || showUpdate || detailsItem != null || confirmDeleteFile != null ||
         confirmRemove != null || (confirmBulk && downloads.any { it.id in selected }) ||
-        confirmClear || confirmCancel != null || confirmRetry != null
+        confirmClear || confirmCancel != null || confirmRetry != null || confirmPause != null || confirmPauseAll != null
     Box(Modifier.fillMaxSize().blurWhen(popupOpen || PopupLayers.count > 0)) {
     DownixBackground {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -598,7 +614,10 @@ private fun MainScreen(
                     if (searchOpen) query = ""
                     searchOpen = !searchOpen
                 },
-                onPauseAll = vm::pauseAll,
+                onPauseAll = {
+                    val risky = downloads.filter { it.isActive && it.resumable == false }
+                    if (risky.isEmpty()) vm.pauseAll() else confirmPauseAll = risky
+                },
                 onClearFinished = { confirmClear = true },
                 onSettings = { showSettings = true },
                 updatePending = updateState is UpdateState.Available ||
@@ -927,6 +946,30 @@ private fun MainScreen(
             onClear = {
                 vm.clearFinished()
                 confirmClear = false
+            }
+        )
+    }
+
+    confirmPause?.let { item ->
+        ConfirmPauseDialog(
+            fileName = item.fileName,
+            count = 1,
+            onKeep = { confirmPause = null },
+            onPause = {
+                vm.pause(item.id)
+                confirmPause = null
+            }
+        )
+    }
+
+    confirmPauseAll?.let { risky ->
+        ConfirmPauseDialog(
+            fileName = "",
+            count = risky.size,
+            onKeep = { confirmPauseAll = null },
+            onPause = {
+                vm.pauseAll()
+                confirmPauseAll = null
             }
         )
     }
@@ -1387,7 +1430,13 @@ private fun DownloadCard(
                     AnimatedIconButton(DownixIcons.OpenFile, "Open file", c.text, { onOpen(openTarget(item)) }, enabled = !selectionMode, animateSwap = false)
                 }
                 item.canPause -> {
-                    AnimatedIconButton(DownixIcons.Pause, "Pause", c.text, { onPause(item.id) }, enabled = !selectionMode, optimisticIcon = DownixIcons.Play, animateSwap = false)
+                    AnimatedIconButton(
+                        DownixIcons.Pause, "Pause", c.text, { onPause(item.id) },
+                        enabled = !selectionMode,
+                        // no instant Play icon when a warning may open first
+                        optimisticIcon = if (item.resumable == false) null else DownixIcons.Play,
+                        animateSwap = false
+                    )
                 }
                 else -> {
                     // paused / canceled: a second button downloads the link again from the start
@@ -1459,6 +1508,7 @@ private fun statusText(kind: StatusKind, item: DownloadItem): String = when (kin
     StatusKind.WAITING -> item.error?.takeIf { it.isNotBlank() } ?: "Waiting for network"
     StatusKind.PAUSED ->
         if (item.isTorrent && item.error == TorrentEngine.CHOOSE_FILES) "Choose files · tap resume"
+        else if (item.resumable == false) "Paused · restarts on resume"
         else if (item.hasKnownSize) "Paused · ${item.percent}%" else "Paused"
     StatusKind.FAILED -> "Failed"
     StatusKind.COMPLETED -> "Completed"
@@ -1609,14 +1659,10 @@ private fun AddLinkDialog(
     var duplicate by remember { mutableStateOf<DownloadItem?>(null) }
     var checking by remember { mutableStateOf(false) }
     var probe by remember { mutableStateOf<LinkProbe?>(null) }
+    val checkJob = remember { arrayOfNulls<Job>(1) } // the running check, so a newer one (or an edit) can replace it
     val canDownload = probe?.status == ProbeStatus.OK || probe?.status == ProbeStatus.WARN
     // Filled from inside the popup window (see below): hides the keyboard of THAT window.
     val hideKeyboard = remember { arrayOf<() -> Unit>({}) }
-
-    LaunchedEffect(Unit) {
-        delay(300) // after the popup has finished opening, so the keyboard does not make it jump
-        runCatching { focus.requestFocus() }
-    }
 
     fun connect() {
         val value = text.trim()
@@ -1624,19 +1670,41 @@ private fun AddLinkDialog(
             showError = true
             return
         }
-        hideKeyboard[0]() // keyboard goes down as soon as Connect is tapped
+        hideKeyboard[0]() // keyboard goes down as soon as Connect starts
         probe = null
         checking = true
-        scope.launch {
+        checkJob[0]?.cancel()
+        checkJob[0] = scope.launch {
             val startedAt = SystemClock.elapsedRealtime()
             val result = LinkChecker.check(value)
-            // The loading state always stays visible for 2.5 s, then the result (ok or error) appears.
-            val remaining = 2500L - (SystemClock.elapsedRealtime() - startedAt)
+            // The loading state always stays visible for 1.5 s, then the result (ok or error) appears.
+            val remaining = CHECK_MIN_MS - (SystemClock.elapsedRealtime() - startedAt)
             if (remaining > 0) delay(remaining)
             checking = false
             // Ignore the answer if the link was edited while checking.
             if (value == text.trim()) probe = result
         }
+    }
+
+    /** Any change of the link throws away an old / running check. */
+    fun resetCheck() {
+        checkJob[0]?.cancel()
+        checking = false
+        showError = false
+        duplicate = null
+        probe = null
+    }
+
+    /** A pasted (or prefilled) link connects by itself, no tap on Connect needed. */
+    fun autoConnect() {
+        if (DownloadEngine.isValidUrl(text.trim())) connect()
+    }
+
+    LaunchedEffect(Unit) {
+        delay(300) // after the popup has finished opening, so the keyboard does not make it jump
+        // Opened with a link already in the box (From clipboard, shared / opened from another app): connect at once.
+        // Otherwise the box is empty: bring up the keyboard for typing / pasting.
+        if (DownloadEngine.isValidUrl(initial.trim())) autoConnect() else runCatching { focus.requestFocus() }
     }
 
     fun submit(skipDuplicateCheck: Boolean = false) {
@@ -1671,11 +1739,12 @@ private fun AddLinkDialog(
         }
         GlassField(
             value = text,
-            onValueChange = {
-                text = it
-                showError = false
-                duplicate = null
-                probe = null
+            onValueChange = { new ->
+                val pasted = new.length - text.length >= PASTE_MIN_CHARS
+                // A whole sentence pasted: keep only the web link inside it.
+                text = if (pasted && !DownloadEngine.isValidUrl(new.trim())) extractLink(new) ?: new else new
+                resetCheck()
+                if (pasted) autoConnect()
             },
             placeholder = "File link",
             isError = showError,
@@ -1699,14 +1768,14 @@ private fun AddLinkDialog(
                                 if (hasText) {
                                     text = ""
                                     runCatching { focus.requestFocus() }
+                                    resetCheck()
                                 } else {
                                     clipboard.getText()?.text?.let {
                                         text = extractLink(it) ?: it.trim()
                                     }
+                                    resetCheck()
+                                    autoConnect() // pasted: connect by itself
                                 }
-                                showError = false
-                                duplicate = null
-                                probe = null
                             },
                         contentAlignment = Alignment.Center
                     ) {
@@ -1802,7 +1871,7 @@ private fun AddLinkDialog(
     }
 }
 
-private enum class ActionMode { CONNECT, CHECKING, READY }
+internal enum class ActionMode { CONNECT, CHECKING, READY }
 
 /**
  * One button that does two jobs in the Add link popup: it starts as a white "Connect", shows a small
@@ -1810,7 +1879,7 @@ private enum class ActionMode { CONNECT, CHECKING, READY }
  * label slides out / in, so the two never overlap or clash.
  */
 @Composable
-private fun MorphActionButton(
+internal fun MorphActionButton(
     mode: ActionMode,
     label: String,
     enabled: Boolean,
@@ -1895,6 +1964,34 @@ private fun ConfirmRetryDialog(item: DownloadItem, onNo: () -> Unit, onYes: () -
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             PillButton("No", onClick = onNo, modifier = Modifier.weight(1f), primary = false)
             PillButton("Yes, download", onClick = onYes, modifier = Modifier.weight(1f), danger = true)
+        }
+    }
+}
+
+/** Shown before pausing a link whose server can not resume: the download would start again from the beginning. */
+@Composable
+private fun ConfirmPauseDialog(fileName: String, count: Int, onKeep: () -> Unit, onPause: () -> Unit) {
+    GlassBottomSheet(
+        onDismiss = onKeep,
+        title = if (count > 1) "Pause all downloads?" else "Pause this download?",
+        instant = true
+    ) {
+        Text(
+            if (count > 1) {
+                "$count of your running downloads do not support resume. If you pause everything, those $count will " +
+                    "start again from the beginning when you continue, and the part already downloaded will be lost."
+            } else {
+                "${fileName.ifBlank { "This download" }} does not support resume. If you pause it, it will start again " +
+                    "from the beginning when you continue, and the part already downloaded will be lost."
+            },
+            color = Downix.colors.textSecondary,
+            fontSize = 13.sp,
+            lineHeight = 18.sp
+        )
+        Spacer(Modifier.height(16.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            PillButton("Keep downloading", onClick = onKeep, modifier = Modifier.weight(1f))
+            PillButton("Pause anyway", onClick = onPause, danger = true, modifier = Modifier.weight(1f))
         }
     }
 }
