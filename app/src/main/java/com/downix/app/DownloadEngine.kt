@@ -10,9 +10,13 @@ import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -50,7 +54,6 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -103,13 +106,27 @@ data class DownloadUpdate(
 /*  Helpers: resizable parallel gate, error types                      */
 /* ------------------------------------------------------------------ */
 
-/** Like a Semaphore, but the number of permits can be changed while downloads are running. */
+/**
+ * Like a Semaphore, but (1) the number of permits can be changed while downloads are running and
+ * (2) it is fair: whoever asked first gets the next free permit (first in, first out).
+ */
 private class Gate(initial: Int) {
-    private val limit = MutableStateFlow(initial.coerceAtLeast(1))
-    private val running = MutableStateFlow(0)
+    private val lock = Any()
+    private var limit = initial.coerceAtLeast(1)
+    private var running = 0
+    private val waiters = ArrayDeque<CompletableDeferred<Unit>>()
 
     fun setLimit(value: Int) {
-        limit.value = value.coerceAtLeast(1)
+        val wake = ArrayList<CompletableDeferred<Unit>>()
+        synchronized(lock) {
+            limit = value.coerceAtLeast(1)
+            // The limit went up: let as many waiting downloads in as there is room for now.
+            while (running < limit && waiters.isNotEmpty()) {
+                running++
+                wake.add(waiters.removeFirst())
+            }
+        }
+        wake.forEach { it.complete(Unit) }
     }
 
     suspend fun <T> withPermit(block: suspend () -> T): T {
@@ -117,21 +134,51 @@ private class Gate(initial: Int) {
         try {
             return block()
         } finally {
-            running.update { it - 1 }
+            release()
         }
     }
 
     private suspend fun acquire() {
-        while (true) {
-            val current = running.value
-            if (current < limit.value) {
-                if (running.compareAndSet(current, current + 1)) return
+        val waiter = CompletableDeferred<Unit>()
+        val immediate = synchronized(lock) {
+            if (running < limit && waiters.isEmpty()) {
+                running++
+                true
             } else {
-                combine(running, limit) { r, l -> r < l }.first { it }
+                waiters.addLast(waiter)
+                false
             }
         }
+        if (immediate) return
+        try {
+            waiter.await()
+        } catch (e: CancellationException) {
+            // Cancelled while waiting. If we are still in the line, just leave it. If a permit was already
+            // handed to us at the same moment, give it back so it is not lost.
+            val handedOver = synchronized(lock) { !waiters.remove(waiter) }
+            if (handedOver) release()
+            throw e
+        }
+    }
+
+    private fun release() {
+        var next: CompletableDeferred<Unit>? = null
+        synchronized(lock) {
+            running--
+            if (running < limit && waiters.isNotEmpty()) {
+                running++
+                next = waiters.removeFirst()
+            }
+        }
+        next?.complete(Unit)
     }
 }
+
+/**
+ * Where the finished bytes are: in a work file that still has to be copied to its final place ([file]), or, in
+ * direct mode (Android 10+, public Downloads), already inside the final file ([uri]), which only has to be "published".
+ */
+private class Done(val file: File?, val uri: Uri?)
 
 /** One piece of a multi-connection download: bytes [start, end). [pos] is the next byte still to fetch. */
 private class Seg(val start: Long, @Volatile var end: Long, @Volatile var pos: Long) {
@@ -185,6 +232,9 @@ private class HttpStatusException(val code: Int) : IOException("Server returned 
 
 /** The server answered a range request with the whole file: it cannot serve parts. */
 private class RangeRefusedException : IOException("Server does not support partial downloads")
+
+/** The file on the server is not the file we have a part of (it was replaced / the link points to another file): start again. */
+private class FileChangedException(message: String = "The file on the server has changed") : IOException(message)
 
 /** A connection that got no answer at all (connect / first byte timed out): the server may not serve that many connections. */
 private class HungConnectionException(cause: Throwable?) : IOException("Server did not answer", cause)
@@ -324,18 +374,32 @@ class DownloadEngine(
         val job = scope.launch {
             try {
                 prev?.join() // wait until the previous run (if it was just paused) fully stops
-                // Real queue time: the download stays "Waiting in queue" and does NOT start until this is over.
-                delay(QUEUE_HOLD_MS)
+                // No artificial delay: the download waits in the queue only when all places are really taken
+                // (the gate below is first-in-first-out) and starts at once otherwise.
                 var attempt = 0
+                var restarts = 0
                 var lastBytes = partialBytes(id)
                 // Not null = every byte is already here (paused / failed while saving): no network needed.
-                var finished: File? = completedFile(id)
+                var finished: Done? = completedWork(id)
                 while (finished == null) {
                     awaitNetwork(id)
                     try {
                         finished = gate.withPermit { download(id, cleanUrl, session, nameFromServer) }
                     } catch (e: Throwable) {
-                        if (e is CancellationException || session.stop != null || !isRetryable(e)) throw e
+                        if (e is CancellationException || session.stop != null) throw e
+                        if (e is FileChangedException) {
+                            // The file on the server is not the one we have a part of: the old bytes are useless.
+                            // Start again from zero (at most twice, so a server that keeps changing cannot loop forever).
+                            if (++restarts > MAX_RESTARTS) {
+                                throw FatalDownloadException("The file on the server keeps changing. Try again later.")
+                            }
+                            deleteWork(id)
+                            attempt = 0
+                            lastBytes = 0L
+                            publish(id, DownloadState.QUEUED, 0L)
+                            continue
+                        }
+                        if (!isRetryable(e)) throw e
                         if (!allowed.value) continue // network problem: wait for the network, no retry is used up
                         // It got further before it broke: this is a bumpy connection, not a dead link, so the
                         // retries start counting from zero again (a long download may drop many times).
@@ -399,7 +463,7 @@ class DownloadEngine(
         val single = partFile(id)
         if (single.exists()) return single.length()
         // multi-connection download: the progress of every piece lives in the .seg file
-        if (!mpartFile(id).exists()) return 0L
+        if (!mpartFile(id).exists() && !targetFile(id).exists()) return 0L
         return loadPlan(segFile(id))?.progress() ?: 0L
     }
 
@@ -447,52 +511,89 @@ class DownloadEngine(
 
     /* -------------------------- core work -------------------------- */
 
-    /** @return the work file that now holds the whole download. */
-    private suspend fun download(id: Long, url: String, session: Session, nameFromServer: Boolean): File {
+    /** @return where the finished bytes are now. */
+    private suspend fun download(id: Long, url: String, session: Session, nameFromServer: Boolean): Done {
         val part = partFile(id)
         publish(id, DownloadState.DOWNLOADING, partialBytes(id))
 
         // Fast path: several connections at once. Falls back to one connection when the link can't do it.
-        if (downloadSegmented(id, url, session, nameFromServer)) return mpartFile(id)
+        downloadSegmented(id, url, session, nameFromServer)?.let { return it }
 
         var restarted = false
         while (true) {
             val existing = if (part.exists()) part.length() else 0L
             val builder = LinkHeaders.apply(Request.Builder().url(url), url)
-            if (existing > 0) builder.header("Range", "bytes=$existing-")
+            // If-Range: continue only when the file is still the same one. When it was replaced, the server sends
+            // the whole new file (200) instead of the rest, and transfer() starts the part file again from zero.
+            var conditional = false
+            if (existing > 0) {
+                builder.header("Range", "bytes=$existing-")
+                loadValidator(id)?.let {
+                    builder.header("If-Range", it)
+                    conditional = true
+                }
+            }
 
             val call = client.newCall(builder.build())
             session.call = call
             if (session.stop != null) throw CancellationException("stopped")
 
             val done = call.execute().use { resp ->
-                transfer(id, session, resp, part, existing, nameFromServer)
+                transfer(id, session, resp, part, existing, nameFromServer, conditional)
             }
             if (done) break
             if (restarted) throw IOException("Server rejected the resume request")
             restarted = true // part file was invalid, loop again from 0
         }
 
-        return part
+        return Done(part, null)
     }
 
-    /** A work file that is already complete, or null when something still has to be downloaded. */
-    private fun completedFile(id: Long): File? {
+    /** Work that is already complete (every byte is here), or null when something still has to be downloaded. */
+    private fun completedWork(id: Long): Done? {
         val meta = metas[id] ?: return null
         val part = partFile(id)
-        if (part.exists()) return part.takeIf { meta.total > 0 && it.length() == meta.total }
+        if (part.exists()) {
+            return if (meta.total > 0 && part.length() == meta.total) Done(part, null) else null
+        }
 
-        val data = mpartFile(id)
-        if (!data.exists()) return null
         val plan = loadPlan(segFile(id)) ?: return null
-        if (data.length() != plan.total || plan.unfinished() != null) return null
+        if (plan.unfinished() != null) return null
+        val data = mpartFile(id)
+        if (data.exists()) {
+            if (data.length() != plan.total) return null
+            meta.total = plan.total
+            return Done(data, null)
+        }
+        val target = loadTarget(id) ?: return null // direct mode: the bytes are already in the final file
         meta.total = plan.total
-        return data
+        return Done(null, target)
     }
 
-    /** Copies the finished file to its final folder and cleans up the work files. */
-    private suspend fun finishDownload(id: Long, session: Session, file: File) {
+    /** Copies the finished file to its final folder (or, in direct mode, publishes it) and cleans up the work files. */
+    private suspend fun finishDownload(id: Long, session: Session, done: Done) {
         val meta = metas[id]!!
+
+        if (done.uri != null) {
+            // Direct mode: no copy, the file is already complete in Downloads. Only "pending" has to be switched off.
+            val size = meta.total
+            publishSaving(id, size, 0)
+            val values = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            val updated = try {
+                appContext.contentResolver.update(done.uri, values, null, null)
+            } catch (e: Exception) {
+                0
+            }
+            if (updated <= 0) {
+                deleteWork(id) // the file is gone: the next Retry downloads it again, cleanly
+                throw FatalDownloadException("The file was removed before it was finished. Tap Retry to download it again.")
+            }
+            clearLocalWork(id)
+            publish(id, DownloadState.COMPLETED, size, 0L, savedUri = done.uri.toString())
+            return
+        }
+
+        val file = checkNotNull(done.file)
         val size = file.length()
         meta.total = size
         publishSaving(id, size, 0)
@@ -510,7 +611,7 @@ class DownloadEngine(
         } catch (e: Exception) {
             throw FatalDownloadException(e.message ?: "Could not save the file")
         }
-        deleteWork(id)
+        clearLocalWork(id)
         publish(id, DownloadState.COMPLETED, size, 0L, savedUri = uri)
     }
 
@@ -526,7 +627,11 @@ class DownloadEngine(
      *    back quietly and the download goes on with fewer connections.
      * Progress of every piece is kept in a .seg file, so pause / resume / app restart continue where they stopped.
      *
-     * @return true = the whole file is in the .mpart file. false = this link can't be done this way
+     * Where the bytes go: on Android 10+ with the default Downloads folder they are written straight into the final
+     * file (a "pending" entry of the media store), so there is no second copy at the end and only the file's own
+     * size is needed. Otherwise (picked folder, Android 9 and below) they go to a work file that is copied at the end.
+     *
+     * @return where the whole file is now. null = this link can't be done this way
      * (no range support, small file, started with one connection earlier, server refuses extra connections);
      * the caller then downloads with a single connection.
      */
@@ -535,16 +640,17 @@ class DownloadEngine(
         url: String,
         session: Session,
         nameFromServer: Boolean
-    ): Boolean {
+    ): Done? {
         // A download that already started with one connection keeps going that way.
-        if (partFile(id).let { it.exists() && it.length() > 0 }) return false
+        if (partFile(id).let { it.exists() && it.length() > 0 }) return null
         if (session.stop != null) throw CancellationException("stopped")
 
-        // 1. Ask for the first byte: tells the size, whether ranges work, and the file name.
+        // 1. Ask for the first byte: tells the size, whether ranges work, the file name and the file's "version stamp".
         //    A probe that hangs is dropped after a few seconds and tried again by itself (no manual pause / resume).
         var total = -1L
         var mime: String? = null
         var serverName: String? = null
+        var probeVersion: String? = null
         var tries = 0
         while (true) {
             val probe = probeClient.newCall(
@@ -559,6 +665,7 @@ class DownloadEngine(
                     if (resp.code == 206) {
                         total = parseContentRangeTotal(resp.header("Content-Range")) ?: -1L
                         mime = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                        probeVersion = validatorOf(resp)
                         if (nameFromServer) serverName = fileNameFromHeaders(resp, mime)
                     }
                 }
@@ -569,20 +676,27 @@ class DownloadEngine(
                 delay(400)
             }
         }
-        if (total < MULTI_MIN_BYTES) return false
+        if (total < MULTI_MIN_BYTES) return null
 
         val meta = metas.getOrPut(id) { Meta(guessFileName(url), total) }
         meta.total = total
         meta.mime = mime
         serverName?.let { meta.fileName = it }
 
+        // The server's file is not the file the saved pieces belong to (replaced / another link): drop the old pieces.
+        val version = probeVersion
+        val oldVersion = loadValidator(id)
+        if (version != null && oldVersion != null && version != oldVersion) deleteWork(id)
+
         // 2. Pieces + saved progress.
         val data = mpartFile(id)
         val seg = segFile(id)
-        val saved = if (data.exists()) loadPlan(seg, total) else null
+        var target = loadTarget(id)
+        val saved = if (data.exists() || target != null) loadPlan(seg, total) else null
         val plan = saved ?: run {
-            data.delete()
-            seg.delete()
+            // No usable saved pieces (new download, other size, damaged .seg file): start from zero.
+            deleteWork(id)
+            target = null
             val first = minOf(START_CONNECTIONS, learnedLimit[id] ?: START_CONNECTIONS)
             val count = (total / MIN_PIECE).toInt().coerceIn(1, first)
             val size = (total + count - 1) / count
@@ -591,16 +705,29 @@ class DownloadEngine(
                 Seg(start, minOf(total, start + size), start)
             }.filter { it.end > it.start })
         }
+        if (version != null) runCatching { validatorFile(id).writeText(version) }
 
+        // Direct mode: a new download goes straight into its final file when that is possible.
+        val goesDirect = target != null || (!data.exists() && directAllowed())
         val free = data.parentFile?.usableSpace ?: Long.MAX_VALUE
-        // Room for the missing bytes plus the second copy made while saving.
-        if (free < (total - plan.progress()) + roomForCopy(total) + MIN_FREE_SPACE) throw FatalDownloadException("Not enough storage space")
+        // Room for the missing bytes, plus (copy mode only) the second copy made while saving.
+        val copyRoom = if (goesDirect) 0L else roomForCopy(total)
+        if (free < (total - plan.progress()) + copyRoom + MIN_FREE_SPACE) throw FatalDownloadException("Not enough storage space")
+        if (target == null && goesDirect) {
+            target = createTarget(id, meta.fileName, meta.mime) // null = Android refused: copy mode is used instead
+        }
+        val direct = target
 
         // 3. Run the connections.
         try {
-            RandomAccessFile(data, "rw").use { raf ->
-                if (raf.length() != total) raf.setLength(total)
-                runWorkers(id, url, session, plan, raf.channel)
+            if (direct != null) {
+                runDirect(id, url, session, plan, direct, total)
+            } else {
+                RandomAccessFile(data, "rw").use { raf ->
+                    if (raf.length() != total) raf.setLength(total)
+                    runWorkers(id, url, session, plan, raf.channel)
+                    runCatching { raf.channel.force(false) }
+                }
             }
             if (plan.unfinished() != null) throw IOException("Connection lost")
             saveProgress(id, plan) // so a pause while saving does not download anything again
@@ -609,12 +736,72 @@ class DownloadEngine(
                 (e is HttpStatusException && e.code in FALLBACK_CODES)
             if (refused && plan.progress() == 0L) {
                 deleteWork(id)
-                return false // this server does not like extra connections: use one
+                return null // this server does not like extra connections: use one
             }
             saveProgress(id, plan)
             throw e
         }
-        return true
+        return if (direct != null) Done(null, direct) else Done(data, null)
+    }
+
+    /* ------------------------ direct mode helpers ------------------------ */
+
+    /** Direct mode needs the media store (Android 10+) and the default Downloads folder. */
+    private fun directAllowed(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && saveFolder.isBlank()
+
+    /**
+     * Creates the final file in Downloads as a "pending" entry (nobody else sees it until it is finished) and
+     * remembers it, so pause / resume / app restart continue in the same file. null = it could not be created.
+     */
+    private fun createTarget(id: Long, name: String, mime: String?): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
+            val type = mime?.takeIf { it.isNotBlank() && it != "application/octet-stream" } ?: mimeFromName(name)
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, type)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    // Android removes a forgotten pending file after 7 days; a long paused download keeps it for 60.
+                    put(MediaStore.MediaColumns.DATE_EXPIRES, System.currentTimeMillis() / 1000 + 60L * 24 * 3600)
+                }
+            }
+            val uri = appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) targetFile(id).writeText(uri.toString())
+            uri
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** The final file of a direct-mode download, or null (copy mode / not started). */
+    private fun loadTarget(id: Long): Uri? = runCatching {
+        targetFile(id).takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }?.let { Uri.parse(it) }
+    }.getOrNull()
+
+    /** Streams the pieces straight into the final file. */
+    private suspend fun runDirect(id: Long, url: String, session: Session, plan: Plan, uri: Uri, total: Long) {
+        val pfd = try {
+            appContext.contentResolver.openFileDescriptor(uri, "rw")
+        } catch (e: Exception) {
+            null
+        } ?: throw FileChangedException("The partly downloaded file is gone") // deleted by the user / expired: start again
+
+        pfd.use {
+            val fd = it.fileDescriptor
+            try {
+                if (Os.fstat(fd).st_size != total) Os.ftruncate(fd, total)
+            } catch (e: ErrnoException) {
+                if (e.errno == OsConstants.ENOSPC) throw FatalDownloadException("Not enough storage space")
+                throw IOException("Could not prepare the file: ${e.message}", e)
+            }
+            // The stream is not closed here on purpose: closing it would close the descriptor that [pfd] owns.
+            val channel = FileOutputStream(fd).channel
+            runWorkers(id, url, session, plan, channel)
+            runCatching { channel.force(false) }
+        }
     }
 
     private suspend fun runWorkers(
@@ -624,6 +811,8 @@ class DownloadEngine(
         plan: Plan,
         channel: FileChannel
     ) {
+        // The file's version stamp, checked on every answer: a server that swaps the file mid-way is noticed.
+        val version = loadValidator(id)
         coroutineScope {
             // How many connections this server really serves ("auto" connections, like IDM / 1DM):
             //  - starts at START_CONNECTIONS;
@@ -664,11 +853,11 @@ class DownloadEngine(
                         if (canRetire && active.get() > limit.get()) break
                         val piece = plan.take() ?: break
                         try {
-                            fetchPiece(url, session, piece, channel, canRetire)
+                            fetchPiece(url, session, piece, channel, canRetire, plan.total, version)
                         } catch (e: IOException) {
                             plan.release(piece)
                             if (e is HungConnectionException || (e is HttpStatusException && e.code in FALLBACK_CODES)) noteHang()
-                            if (canRetire && e !is FatalDownloadException) break
+                            if (canRetire && e !is FatalDownloadException && e !is FileChangedException) break
                             throw e
                         }
                     }
@@ -708,6 +897,9 @@ class DownloadEngine(
                         error = if (silent) "No data · reconnecting" else null
                     )
                     if (now - lastSave >= SAVE_EVERY_MS) {
+                        // Bytes first, then the note about them: after a power loss the note must never claim
+                        // more than what really reached the storage.
+                        runCatching { channel.force(false) }
                         saveProgress(id, plan)
                         lastSave = now
                     }
@@ -747,7 +939,7 @@ class DownloadEngine(
                 while (true) {
                     val left = plan.take() ?: break
                     try {
-                        fetchPiece(url, session, left, channel, false)
+                        fetchPiece(url, session, left, channel, false, plan.total, version)
                     } catch (e: IOException) {
                         plan.release(left)
                         throw e
@@ -768,7 +960,9 @@ class DownloadEngine(
         session: Session,
         piece: Seg,
         channel: FileChannel,
-        canRetire: Boolean
+        canRetire: Boolean,
+        total: Long,
+        version: String?
     ) {
         val buffer = ByteArray(BUFFER_SIZE)
         var failures = 0
@@ -788,6 +982,8 @@ class DownloadEngine(
                 call.execute().use { resp ->
                     if (resp.code == 200) throw RangeRefusedException()
                     if (resp.code != 206) throw HttpStatusException(resp.code)
+                    // Never write bytes that do not belong at this place (wrong range, replaced file).
+                    verifyRange(resp, before, total, version)
                     val input = (resp.body ?: throw IOException("Empty response from server")).byteStream()
                     while (true) {
                         coroutineContext.ensureActive()
@@ -819,7 +1015,9 @@ class DownloadEngine(
                     failures = 0
                 }
             } catch (e: IOException) {
-                if (e is HttpStatusException || e is RangeRefusedException || e is FatalDownloadException) throw e
+                if (e is HttpStatusException || e is RangeRefusedException || e is FatalDownloadException ||
+                    e is FileChangedException
+                ) throw e
                 if (session.stop != null) throw CancellationException("stopped")
                 // An extra connection that hangs gives up at once; the manager then decides how many the server likes.
                 if (canRetire && e is SocketTimeoutException) {
@@ -881,7 +1079,8 @@ class DownloadEngine(
         resp: Response,
         part: File,
         existing: Long,
-        nameFromServer: Boolean
+        nameFromServer: Boolean,
+        conditional: Boolean = false // the request carried If-Range
     ): Boolean {
         if (resp.code == 416 && existing > 0) {
             part.delete()
@@ -902,13 +1101,24 @@ class DownloadEngine(
         }
 
         val meta = metas.getOrPut(id) { Meta(guessFileName(resp.request.url.toString()), total) }
+        // The rest of the file has another total size than the file we have a part of: it is not the same file.
+        if (resuming && meta.total > 0 && total > 0 && total != meta.total) {
+            part.delete()
+            return false
+        }
         meta.total = total
         meta.mime = resp.header("Content-Type")?.substringBefore(';')?.trim()
         if (nameFromServer) meta.fileName = fileNameFromHeaders(resp, meta.mime)
+        // A new file from byte 0: remember its version stamp, so a later resume can check it is still the same file.
+        if (!resuming) {
+            val stamp = validatorOf(resp)
+            runCatching { if (stamp == null) validatorFile(id).delete() else validatorFile(id).writeText(stamp) }
+        }
         val ranges = resp.header("Accept-Ranges")
         meta.resumable = when {
             resp.code == 206 -> true
-            existing > 0 -> false // asked for the rest of the file, got the whole file
+            // asked for the rest of the file, got the whole file (with If-Range this just means "the file changed")
+            existing > 0 && !conditional -> false
             ranges?.contains("none", true) == true -> false
             ranges?.contains("bytes", true) == true -> true
             else -> meta.resumable // not told: keep what the first probe found (or unknown)
@@ -965,6 +1175,12 @@ class DownloadEngine(
 
     private fun onFailed(id: Long, t: Throwable) {
         val message = when (t) {
+            is HttpStatusException -> when (t.code) {
+                401 -> "This link needs a login (HTTP 401)"
+                403, 404, 410 ->
+                    "Link expired or blocked (HTTP ${t.code}). Open Details and tap Change link to continue with a new link."
+                else -> "Server returned HTTP ${t.code}"
+            }
             is UnknownHostException -> "No internet connection or server not found"
             is SocketTimeoutException -> "Connection timed out"
             is SSLException -> "Secure connection failed"
@@ -1024,12 +1240,54 @@ class DownloadEngine(
         return File(dir, "$id.$extension")
     }
 
-    /** Deletes every work file of a download. */
-    private fun deleteWork(id: Long) {
+    /** Note about the final file of a direct-mode download (see [downloadSegmented]). */
+    private fun targetFile(id: Long): File = workFile(id, "target")
+
+    /** The file's "version stamp" (ETag / Last-Modified) seen when the download started. */
+    private fun validatorFile(id: Long): File = workFile(id, "ver")
+
+    /** The server's version stamp of the file: a strong ETag, else Last-Modified. null = the server gives none. */
+    private fun validatorOf(resp: Response): String? {
+        val etag = resp.header("ETag")?.trim()
+        if (!etag.isNullOrEmpty() && !etag.startsWith("W/")) return etag
+        return resp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun loadValidator(id: Long): String? = runCatching {
+        validatorFile(id).takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
+    }.getOrNull()
+
+    /**
+     * Checks that an answer to a range request really is the part we asked for, and of the same file.
+     * Wrong data would be written into the file silently and only show up as a broken file later.
+     */
+    private fun verifyRange(resp: Response, expectedStart: Long, total: Long, version: String?) {
+        val seen = validatorOf(resp)
+        if (version != null && seen != null && seen != version) throw FileChangedException()
+        val header = resp.header("Content-Range") ?: return
+        val match = CONTENT_RANGE.matchEntire(header.trim()) ?: return
+        val start = match.groupValues[1].toLongOrNull() ?: return
+        val size = match.groupValues[3].toLongOrNull()
+        if (size != null && size != total) throw FileChangedException()
+        if (start != expectedStart) throw IOException("Server sent the wrong part of the file")
+    }
+
+    /** Deletes the work files on this app's side only. The finished file in Downloads is not touched. */
+    private fun clearLocalWork(id: Long) {
         partFile(id).delete()
         mpartFile(id).delete()
         segFile(id).delete()
         File(segFile(id).parentFile, segFile(id).name + ".tmp").delete()
+        targetFile(id).delete()
+        validatorFile(id).delete()
+    }
+
+    /** Deletes every work file of a download, and the unfinished ("pending") file in Downloads of a direct-mode download. */
+    private fun deleteWork(id: Long) {
+        loadTarget(id)?.let { uri ->
+            runCatching { appContext.contentResolver.delete(uri, null, null) }
+        }
+        clearLocalWork(id)
     }
 
     /**
@@ -1179,9 +1437,13 @@ class DownloadEngine(
         private val FALLBACK_CODES = setOf(403, 429, 503)
 
         private const val TICK_MS = 400L
-        private const val QUEUE_HOLD_MS = 1000L
         private const val MIN_FREE_SPACE = 5L * 1024 * 1024
-        private val RETRY_DELAYS_SEC = longArrayOf(2, 5, 10, 20, 30, 60)
+        private const val MAX_RESTARTS = 2                   // how often a changed file may restart the download from zero
+        private const val MAX_NAME_BYTES = 200               // a file name longer than this fails to save (limit is 255)
+        private val CONTENT_RANGE = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+        // About 12 minutes in total before a connection problem ends as "failed" (the count starts again whenever the
+        // download got further, so a long download can survive many drops).
+        private val RETRY_DELAYS_SEC = longArrayOf(2, 5, 10, 20, 30, 60, 60, 120, 120, 300)
 
         private fun isAllowed(state: NetworkState, wifiOnly: Boolean): Boolean =
             state != NetworkState.NONE && (!wifiOnly || state == NetworkState.UNMETERED)
@@ -1206,7 +1468,23 @@ class DownloadEngine(
                 .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_")
                 .trim()
                 .trimStart('.')
-            return cleaned.ifBlank { "download_${System.currentTimeMillis()}" }
+            return limitLength(cleaned.ifBlank { "download_${System.currentTimeMillis()}" })
+        }
+
+        /**
+         * Android refuses names longer than 255 bytes (Bangla letters take 3 bytes each), and it would only say so
+         * after the whole file is downloaded. So a long name is shortened now, the extension is kept.
+         */
+        private fun limitLength(name: String): String {
+            fun bytes(s: String) = s.toByteArray(Charsets.UTF_8).size
+            if (bytes(name) <= MAX_NAME_BYTES) return name
+            val dot = name.lastIndexOf('.')
+            val ext = if (dot > 0 && name.length - dot <= 12) name.substring(dot) else ""
+            var base = name.substring(0, name.length - ext.length)
+            val room = MAX_NAME_BYTES - bytes(ext)
+            while (base.isNotEmpty() && bytes(base) > room) base = base.dropLast(1)
+            if (base.isNotEmpty() && Character.isHighSurrogate(base.last())) base = base.dropLast(1)
+            return base.trimEnd().ifEmpty { "download" } + ext
         }
 
         private fun guessFileName(url: String): String {

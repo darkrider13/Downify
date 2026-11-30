@@ -311,6 +311,7 @@ internal fun DetailsDialog(
     onDeleteFile: () -> Unit,
     onOpenFolder: () -> Unit = {},
     onStopSeeding: () -> Unit = {},
+    onChangeLink: () -> Unit = {},
     loadFiles: suspend () -> List<TorrentFileInfo>? = { null }
 ) {
     GlassBottomSheet(onDismiss = onClose, title = "Details", instant = true) {
@@ -460,6 +461,11 @@ internal fun DetailsDialog(
         }
         if (item.isFolderTorrent) {
             PillButton("Open folder", onClick = onOpenFolder, modifier = Modifier.fillMaxWidth(), primary = false)
+            Spacer(Modifier.height(10.dp))
+        }
+        // A link that expired (or was blocked) can get a new address and continue the same half file.
+        if (!item.isTorrent && (item.state == DownloadState.PAUSED || item.state == DownloadState.FAILED)) {
+            PillButton("Change link", onClick = onChangeLink, modifier = Modifier.fillMaxWidth(), primary = false)
             Spacer(Modifier.height(10.dp))
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

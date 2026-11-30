@@ -112,6 +112,18 @@ interface DownloadDao {
     @Query("SELECT id FROM downloads WHERE state IN ('DOWNLOADING', 'QUEUED', 'WAITING')")
     suspend fun getActiveIds(): List<Long>
 
+    /** Normal links that were running when the app was closed: they start again by themselves (see DownloadRepository). */
+    @Query("SELECT id FROM downloads WHERE kind = 'HTTP' AND state IN ('DOWNLOADING', 'QUEUED', 'WAITING')")
+    suspend fun getActiveHttpIds(): List<Long>
+
+    /** Failed links: "Clear finished" removes their rows, so their half-downloaded files must be removed first. */
+    @Query("SELECT id FROM downloads WHERE kind = 'HTTP' AND state = 'FAILED'")
+    suspend fun getFailedHttpIds(): List<Long>
+
+    /** A new link for an existing item (the old one expired). The half file is kept. */
+    @Query("UPDATE downloads SET url = :url, error = NULL WHERE id = :id")
+    suspend fun setUrl(id: Long, url: String)
+
     /** Torrents that were running when the app was closed: they start again by themselves. */
     @Query("SELECT id FROM downloads WHERE kind = 'TORRENT' AND state IN ('DOWNLOADING', 'QUEUED', 'WAITING')")
     suspend fun getActiveTorrentIds(): List<Long>
@@ -338,6 +350,7 @@ class DownloadRepository private constructor(context: Context) {
         }
         ready = scope.launch {
             val torrentsToResume = dao.getActiveTorrentIds() // read BEFORE they are marked as paused
+            val linksToResume = dao.getActiveHttpIds()
             dao.resetInterrupted()
             // Torrents that finished while seeding and were cut off by an app close: free their work folder.
             // With seeding on, they are shared again; otherwise the work folder is deleted.
@@ -349,7 +362,17 @@ class DownloadRepository private constructor(context: Context) {
             torrentsToResume.forEach { id ->
                 dao.getById(id)?.let { torrents.start(it.id, it.url, it.fileName.ifBlank { null }) }
             }
-            if (torrentsToResume.isNotEmpty() || restored) DownloadService.start(appContext)
+            // Normal links too: when Android (or the user) closed the app while they were running, they go on by
+            // themselves, like in every professional download manager. A link whose server can not continue a half
+            // file is left paused: starting it again would silently throw the progress away and use the data again.
+            var linksStarted = false
+            linksToResume.forEach { id ->
+                val row = dao.getById(id) ?: return@forEach
+                if (row.resumable == false) return@forEach
+                engine.start(row.id, row.url, row.fileName.ifBlank { null }, row.totalBytes)
+                linksStarted = true
+            }
+            if (torrentsToResume.isNotEmpty() || linksStarted || restored) DownloadService.start(appContext)
         }
     }
 
@@ -482,7 +505,29 @@ class DownloadRepository private constructor(context: Context) {
 
     suspend fun clearFinished() {
         torrents.stopAllSeeding() // only finished torrents are shared, and they are all leaving the list
+        // A failed link keeps its half-downloaded file (so Retry can continue). It is leaving the list now, so the
+        // file must go with it, otherwise it stays on the phone forever, invisible and taking space.
+        dao.getFailedHttpIds().forEach { engine.deletePartial(it) }
         dao.clearFinished()
+    }
+
+    /**
+     * Gives a stopped (paused / failed) link a new address and continues, for example when the old link expired.
+     * The half file is kept: if the new link serves the same file it goes on from where it was, if it serves another
+     * file (other size / version) the engine notices and starts that file from the beginning.
+     * @return an error text, or null when it worked.
+     */
+    suspend fun changeLink(id: Long, newUrl: String): String? {
+        if (!DownloadEngine.isValidUrl(newUrl)) return "That doesn't look like a valid link."
+        ready.join()
+        val row = dao.getById(id) ?: return "This download is not in the list any more."
+        if (row.kind != DownloadKind.HTTP.name) return "Only normal links can be changed."
+        if (row.state == DownloadState.COMPLETED.name) return "This download is already finished."
+        if (engine.isRunning(id)) return "Pause the download first."
+        val clean = DownloadEngine.normalizeUrl(newUrl)
+        dao.setUrl(id, clean)
+        engine.start(id, clean, row.fileName.ifBlank { null }, row.totalBytes)
+        return null
     }
 
     /** The existing list item with the same link, or null. */

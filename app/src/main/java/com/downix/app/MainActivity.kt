@@ -354,6 +354,14 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
     fun remove(id: Long) { viewModelScope.launch { repo.remove(id) } }
+    /** Gives a paused / failed link a new address (the old one expired) and continues the same file. */
+    fun changeLink(id: Long, link: String, onResult: (String?) -> Unit) {
+        viewModelScope.launch {
+            val error = repo.changeLink(id, link)
+            if (error == null) DownloadService.start(app)
+            onResult(error)
+        }
+    }
     /** Download the same link again from the start (a finished file stays on the phone). */
     fun restart(item: DownloadItem) {
         viewModelScope.launch {
@@ -444,6 +452,7 @@ private fun MainScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var detailsId by remember { mutableStateOf<Long?>(null) }
     var confirmDeleteFile by remember { mutableStateOf<DownloadItem?>(null) }
+    var changeLinkItem by remember { mutableStateOf<DownloadItem?>(null) }
     val visible = remember(downloads, filter, query) { applyListTools(downloads, filter, query) }
     val detailsItem = downloads.firstOrNull { it.id == detailsId }
 
@@ -627,6 +636,7 @@ private fun MainScreen(
     // The blur is switched on from the very same state that opens a popup, in the same frame (no waiting for the
     // popup window to register itself). It goes away in the same frame the popup closes.
     val popupOpen = showAdd || showMagnet || filesDialogId != null || showUpdate || detailsItem != null || confirmDeleteFile != null ||
+        changeLinkItem != null ||
         confirmRemove != null || (confirmBulk && downloads.any { it.id in selected }) ||
         confirmClear || confirmCancel != null || confirmRetry != null || confirmPause != null || confirmPauseAll != null
     Box(Modifier.fillMaxSize().blurWhen(popupOpen || PopupLayers.count > 0)) {
@@ -912,7 +922,20 @@ private fun MainScreen(
                 vm.stopSeeding(detailsItem.id)
                 showToast("Stopped seeding")
             },
+            onChangeLink = { changeLinkItem = detailsItem },
             loadFiles = { vm.torrentFiles(detailsItem.id) }
+        )
+    }
+
+    changeLinkItem?.let { item ->
+        ChangeLinkDialog(
+            item = item,
+            onDismiss = { changeLinkItem = null },
+            onSubmit = { link ->
+                vm.changeLink(item.id, link) { error -> showToast(error ?: "New link set. Continuing the download.") }
+                changeLinkItem = null
+                detailsId = null
+            }
         )
     }
 
