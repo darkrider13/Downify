@@ -14,6 +14,7 @@ import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -54,7 +55,9 @@ import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
@@ -156,6 +159,10 @@ private class Plan(val total: Long, initial: List<Seg>) {
 
     @Synchronized fun release(seg: Seg) { seg.owned = false }
 
+    /** true = a free connection would find something to download (an unowned piece or one big enough to split). */
+    @Synchronized fun hasWork(): Boolean =
+        segs.any { !it.owned && it.pos < it.end } || segs.any { it.owned && it.end - it.pos >= MIN_SPLIT }
+
     @Synchronized fun progress(): Long = segs.sumOf { it.done }.coerceAtMost(total)
 
     @Synchronized fun unfinished(): Seg? = segs.firstOrNull { it.pos < it.end }
@@ -178,6 +185,9 @@ private class HttpStatusException(val code: Int) : IOException("Server returned 
 
 /** The server answered a range request with the whole file: it cannot serve parts. */
 private class RangeRefusedException : IOException("Server does not support partial downloads")
+
+/** A connection that got no answer at all (connect / first byte timed out): the server may not serve that many connections. */
+private class HungConnectionException(cause: Throwable?) : IOException("Server did not answer", cause)
 
 /* ------------------------------------------------------------------ */
 /*  Engine                                                             */
@@ -260,6 +270,8 @@ class DownloadEngine(
     private val jobs = ConcurrentHashMap<Long, Job>()
     private val sessions = ConcurrentHashMap<Long, Session>()
     private val metas = ConcurrentHashMap<Long, Meta>()
+    /** How many connections a download's server was found to serve (learned while downloading). */
+    private val learnedLimit = ConcurrentHashMap<Long, Int>()
 
     init {
         // Network lost (or Wi-Fi only switched on while on mobile data): cut the running connections.
@@ -506,7 +518,7 @@ class DownloadEngine(
 
     /**
      * Same method as IDM / 1DM ("dynamic segmentation"):
-     *  - the file is cut into [CONNECTIONS] pieces, every connection streams its own piece with ONE long request;
+     *  - the file is cut into pieces (one per starting connection), every connection streams its own piece with ONE long request;
      *  - a connection that finishes takes half of the biggest piece that is still running (work stealing),
      *    so all connections stay busy to the very end and very few new requests are needed;
      *  - a connection that gets no data for a few seconds is dropped and opened again (read timeout);
@@ -571,7 +583,8 @@ class DownloadEngine(
         val plan = saved ?: run {
             data.delete()
             seg.delete()
-            val count = (total / MIN_PIECE).toInt().coerceIn(1, CONNECTIONS)
+            val first = minOf(START_CONNECTIONS, learnedLimit[id] ?: START_CONNECTIONS)
+            val count = (total / MIN_PIECE).toInt().coerceIn(1, first)
             val size = (total + count - 1) / count
             Plan(total, (0 until count).map { i ->
                 val start = i * size
@@ -612,12 +625,71 @@ class DownloadEngine(
         channel: FileChannel
     ) {
         coroutineScope {
-            // Progress, speed and saving the piece list every few seconds.
+            // How many connections this server really serves ("auto" connections, like IDM / 1DM):
+            //  - starts at START_CONNECTIONS;
+            //  - goes DOWN when a new connection just hangs while the others keep receiving data
+            //    (the server limits connections; more would only make everything stall);
+            //  - goes UP by two while more connections still make the download faster.
+            val ceiling = AtomicInteger(learnedLimit[id] ?: MAX_CONNECTIONS)
+            val limit = AtomicInteger(minOf(START_CONNECTIONS, ceiling.get()))
+            val active = AtomicInteger(0)
+            val counter = AtomicInteger(0)
+            val lastMoveAt = AtomicLong(SystemClock.elapsedRealtime())
+            val lastHangAt = AtomicLong(0L)
+            val workers = CopyOnWriteArrayList<Deferred<Unit>>()
+
+            fun noteHang() {
+                val now = SystemClock.elapsedRealtime()
+                lastHangAt.set(now)
+                // Others still receive data = the server does not serve more connections than it has now.
+                // Nothing arrives at all = the network (or the whole server) is the problem: keep the numbers.
+                if (now - lastMoveAt.get() < MOVING_MS) {
+                    val better = (active.get() - 1).coerceAtLeast(1)
+                    if (better < limit.get()) limit.set(better)
+                    if (better < ceiling.get()) {
+                        ceiling.set(better)
+                        learnedLimit[id] = better
+                    }
+                }
+            }
+
+            suspend fun worker(number: Int, startDelay: Long) {
+                // Connection 1 never gives up; the others step back quietly when the server does not like them
+                // (the progress loop below opens a new one when there is room again).
+                val canRetire = number > 1
+                if (startDelay > 0) delay(startDelay)
+                active.incrementAndGet()
+                try {
+                    while (true) {
+                        if (canRetire && active.get() > limit.get()) break
+                        val piece = plan.take() ?: break
+                        try {
+                            fetchPiece(url, session, piece, channel, canRetire)
+                        } catch (e: IOException) {
+                            plan.release(piece)
+                            if (e is HungConnectionException || (e is HttpStatusException && e.code in FALLBACK_CODES)) noteHang()
+                            if (canRetire && e !is FatalDownloadException) break
+                            throw e
+                        }
+                    }
+                } finally {
+                    active.decrementAndGet()
+                }
+            }
+
+            fun spawn(startDelay: Long) {
+                val number = counter.incrementAndGet()
+                workers.add(async { worker(number, startDelay) })
+            }
+
+            // Progress, speed, saving the piece list, and the "how many connections" decisions.
             val ticker = launch {
                 var lastBytes = plan.progress()
                 var lastTick = SystemClock.elapsedRealtime()
                 var lastSave = lastTick
+                var lastAdapt = lastTick
                 var speed = 0L
+                var speedAtRaise = 0L
                 publish(id, DownloadState.DOWNLOADING, lastBytes, 0L)
                 while (true) {
                     delay(TICK_MS)
@@ -625,43 +697,57 @@ class DownloadEngine(
                     val dt = now - lastTick
                     if (dt <= 0) continue
                     val bytes = plan.progress()
+                    if (bytes > lastBytes) lastMoveAt.set(now)
                     val instant = (bytes - lastBytes).coerceAtLeast(0L) * 1000 / dt
                     speed = if (speed == 0L) instant else (speed * 6 + instant * 4) / 10
                     lastTick = now
                     lastBytes = bytes
-                    publish(id, DownloadState.DOWNLOADING, bytes, speed)
+                    val silent = now - lastMoveAt.get() >= STALL_NOTICE_MS
+                    publish(
+                        id, DownloadState.DOWNLOADING, bytes, speed,
+                        error = if (silent) "No data · reconnecting" else null
+                    )
                     if (now - lastSave >= SAVE_EVERY_MS) {
                         saveProgress(id, plan)
                         lastSave = now
                     }
-                }
-            }
-
-            val workers = (1..CONNECTIONS).map { number ->
-                async {
-                    // Connection 1 never gives up; the others open one after another and step back quietly
-                    // when the server does not like them.
-                    val canRetire = number > 1
-                    if (canRetire) delay((number - 1) * RAMP_MS)
-                    while (true) {
-                        val piece = plan.take() ?: break
-                        try {
-                            fetchPiece(url, session, piece, channel)
-                        } catch (e: IOException) {
-                            plan.release(piece)
-                            if (canRetire && e !is FatalDownloadException) break
-                            throw e
+                    if (now - lastAdapt >= ADAPT_MS) {
+                        lastAdapt = now
+                        if (plan.hasWork()) {
+                            val free = limit.get() - active.get()
+                            if (free > 0) {
+                                // a connection that hung or dropped is replaced
+                                repeat(free) { spawn(it * RAMP_MS) }
+                            } else if (
+                                limit.get() < ceiling.get() &&
+                                now - lastHangAt.get() > QUIET_MS &&
+                                speed > 0 &&
+                                (speedAtRaise == 0L || speed >= speedAtRaise * 115 / 100)
+                            ) {
+                                // everything is in use and the last raise paid off: try two more
+                                speedAtRaise = speed
+                                val up = minOf(ceiling.get(), limit.get() + 2)
+                                limit.set(up)
+                                repeat(up - active.get()) { spawn(it * RAMP_MS) }
+                            }
                         }
                     }
                 }
             }
+
+            repeat(limit.get()) { spawn(it * RAMP_MS) }
             try {
-                workers.awaitAll()
+                // new connections can join while others run, so wait until none is left
+                while (true) {
+                    val running = workers.filter { it.isActive }
+                    if (running.isEmpty()) break
+                    running.awaitAll()
+                }
                 // A piece that a stepped-back connection gave back after the others had finished.
                 while (true) {
                     val left = plan.take() ?: break
                     try {
-                        fetchPiece(url, session, left, channel)
+                        fetchPiece(url, session, left, channel, false)
                     } catch (e: IOException) {
                         plan.release(left)
                         throw e
@@ -681,10 +767,12 @@ class DownloadEngine(
         url: String,
         session: Session,
         piece: Seg,
-        channel: FileChannel
+        channel: FileChannel,
+        canRetire: Boolean
     ) {
         val buffer = ByteArray(BUFFER_SIZE)
         var failures = 0
+        val startPos = piece.pos
 
         while (piece.pos < piece.end) {
             coroutineContext.ensureActive()
@@ -723,7 +811,9 @@ class DownloadEngine(
                 }
                 if (piece.pos < piece.end && piece.pos == before) {
                     // the server closed the connection without sending anything
-                    if (++failures > MAX_CHUNK_FAILURES) throw IOException("Connection lost")
+                    if (++failures > MAX_CHUNK_FAILURES) {
+                        throw if (canRetire && piece.pos == startPos) HungConnectionException(null) else IOException("Connection lost")
+                    }
                     delay(500)
                 } else {
                     failures = 0
@@ -731,8 +821,14 @@ class DownloadEngine(
             } catch (e: IOException) {
                 if (e is HttpStatusException || e is RangeRefusedException || e is FatalDownloadException) throw e
                 if (session.stop != null) throw CancellationException("stopped")
+                // An extra connection that hangs gives up at once; the manager then decides how many the server likes.
+                if (canRetire && e is SocketTimeoutException) {
+                    throw if (piece.pos == startPos) HungConnectionException(e) else e
+                }
                 if (piece.pos > before) failures = 0 // it did make progress before it broke
-                if (++failures > MAX_CHUNK_FAILURES) throw e
+                if (++failures > MAX_CHUNK_FAILURES) {
+                    throw if (canRetire && piece.pos == startPos) HungConnectionException(e) else e
+                }
                 delay(700) // stalled / dropped connection: open a fresh one for the rest of the piece
             } finally {
                 session.calls.remove(call)
@@ -1068,7 +1164,12 @@ class DownloadEngine(
     companion object {
         private const val BUFFER_SIZE = 128 * 1024
         private const val SAVE_BUFFER_SIZE = 1024 * 1024      // bigger pieces = faster saving
-        private const val CONNECTIONS = 12                   // parallel connections per download
+        private const val START_CONNECTIONS = 8             // connections a download starts with
+        private const val MAX_CONNECTIONS = 16               // never more than this, even when it still gets faster
+        private const val ADAPT_MS = 6_000L                  // how often the number of connections is reconsidered
+        private const val QUIET_MS = 15_000L                 // no new connections for this long after one hung
+        private const val MOVING_MS = 5_000L                 // data arrived within this time = others are fine
+        private const val STALL_NOTICE_MS = 6_000L           // no data this long = tell the user
         private const val MULTI_MIN_BYTES = 4L * 1024 * 1024 // smaller files use one connection
         private const val MIN_PIECE = 1L * 1024 * 1024      // smallest first piece of a multi-connection download
         private const val RAMP_MS = 150L                     // pause between opening the connections

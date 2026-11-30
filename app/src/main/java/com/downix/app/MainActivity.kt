@@ -1557,7 +1557,7 @@ private enum class StatusKind { CONNECTING, RUNNING, SAVING, QUEUED, WAITING, PA
 
 private fun statusText(kind: StatusKind, item: DownloadItem): String = when (kind) {
     StatusKind.CONNECTING ->
-        if (!item.isTorrent) "Connecting"
+        if (!item.isTorrent) item.error?.takeIf { it.isNotBlank() } ?: "Connecting"
         else if (item.error == TorrentEngine.NO_PEERS) "No peers yet · still searching"
         else "Finding peers"
     StatusKind.SAVING -> "Saving file · ${maxOf(item.savingPercent, 0)}%"
