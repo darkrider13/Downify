@@ -348,6 +348,8 @@ class DownloadService : Service() {
     private var watchJob: Job? = null
     private var renderJob: Job? = null
     private var stopJob: Job? = null
+    private var lockJob: Job? = null
+    @Volatile private var wantLocks = false
 
     override fun onCreate() {
         super.onCreate()
@@ -428,6 +430,15 @@ class DownloadService : Service() {
     private fun watch() {
         watchJob?.cancel()
         renderJob?.cancel()
+        lockJob?.cancel()
+
+        // 0) renew the wake lock on a timer: it times out after 10 minutes, and a stalled download sends no updates
+        lockJob = scope.launch {
+            while (true) {
+                delay(LOCK_RENEW_MS)
+                if (wantLocks) locks.acquire()
+            }
+        }
 
         // 1) when to stop
         watchJob = scope.launch {
@@ -443,7 +454,12 @@ class DownloadService : Service() {
                 val active = list.filter { it.isActive }
                 val seeding = list.filter { it.seeding != null }
                 // seeding keeps the CPU / Wi-Fi awake too, otherwise uploads stop when the screen is off
-                if (list.any { it.state == DownloadState.DOWNLOADING } || seeding.isNotEmpty()) locks.acquire() else locks.release()
+                // Also while a failed connection waits to be retried: that timer would freeze if the CPU went to sleep.
+                wantLocks = list.any {
+                    it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED ||
+                        (it.state == DownloadState.WAITING && it.error?.startsWith("Connection problem") == true)
+                } || seeding.isNotEmpty()
+                if (wantLocks) locks.acquire() else locks.release()
                 if (active.isNotEmpty()) DownloadNotifier.updateOngoing(this@DownloadService, active)
                 else if (seeding.isNotEmpty()) DownloadNotifier.updateSeeding(this@DownloadService, seeding)
                 delay(UPDATE_INTERVAL_MS)
@@ -460,9 +476,11 @@ class DownloadService : Service() {
     }
 
     private fun shutDown() {
+        wantLocks = false
         locks.release()
         watchJob?.cancel()
         renderJob?.cancel()
+        lockJob?.cancel()
         foregroundStarted = false
         activeNow = -1
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -477,6 +495,7 @@ class DownloadService : Service() {
 
         private const val UPDATE_INTERVAL_MS = 1_000L
         private const val IDLE_GRACE_MS = 3_000L
+        private const val LOCK_RENEW_MS = 60_000L
 
         /** Call after a download was added or resumed. Safe to call many times. */
         fun start(context: Context) {

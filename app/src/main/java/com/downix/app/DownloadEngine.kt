@@ -3,6 +3,8 @@ package com.downix.app
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -195,7 +197,7 @@ private class RangeRefusedException : IOException("Server does not support parti
  * The engine does not touch the database. The repository listens to [updates] and persists them.
  *
  * Network aware (Step 6): with no network (or Wi-Fi only on mobile data) a download goes to WAITING and continues
- * by itself when the network is back. Connection problems are retried up to 3 times (2s, 5s, 10s).
+ * by itself when the network is back. Connection problems are retried (2s, 5s, 10s, 20s, 30s, 60s; the count starts again whenever it got further).
  */
 class DownloadEngine(
     context: Context,
@@ -267,6 +269,23 @@ class DownloadEngine(
                 if (!ok) sessions.values.forEach { it.cancelAll() }
             }
         }
+        // The phone moved to another network (Wi-Fi <-> mobile data, another Wi-Fi; this happens by itself while the
+        // screen is off). The old connections are dead but would only notice after the 10 s read timeout, and some
+        // never do. Cut them now: every connection reopens at once on the new network and goes on from where it was.
+        runCatching {
+            appContext.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
+                object : ConnectivityManager.NetworkCallback() {
+                    private var first = true // the first call only reports the network that is already in use
+                    override fun onAvailable(network: Network) {
+                        if (first) {
+                            first = false
+                            return
+                        }
+                        sessions.values.forEach { it.cancelAll() }
+                    }
+                }
+            )
+        }
     }
 
     /* -------------------------- public API -------------------------- */
@@ -296,6 +315,7 @@ class DownloadEngine(
                 // Real queue time: the download stays "Waiting in queue" and does NOT start until this is over.
                 delay(QUEUE_HOLD_MS)
                 var attempt = 0
+                var lastBytes = partialBytes(id)
                 // Not null = every byte is already here (paused / failed while saving): no network needed.
                 var finished: File? = completedFile(id)
                 while (finished == null) {
@@ -305,6 +325,11 @@ class DownloadEngine(
                     } catch (e: Throwable) {
                         if (e is CancellationException || session.stop != null || !isRetryable(e)) throw e
                         if (!allowed.value) continue // network problem: wait for the network, no retry is used up
+                        // It got further before it broke: this is a bumpy connection, not a dead link, so the
+                        // retries start counting from zero again (a long download may drop many times).
+                        val now = partialBytes(id)
+                        if (now > lastBytes) attempt = 0
+                        lastBytes = now
                         if (attempt >= RETRY_DELAYS_SEC.size) throw e
                         val wait = RETRY_DELAYS_SEC[attempt]
                         attempt++
@@ -1055,7 +1080,7 @@ class DownloadEngine(
         private const val TICK_MS = 400L
         private const val QUEUE_HOLD_MS = 1000L
         private const val MIN_FREE_SPACE = 5L * 1024 * 1024
-        private val RETRY_DELAYS_SEC = longArrayOf(2, 5, 10)
+        private val RETRY_DELAYS_SEC = longArrayOf(2, 5, 10, 20, 30, 60)
 
         private fun isAllowed(state: NetworkState, wifiOnly: Boolean): Boolean =
             state != NetworkState.NONE && (!wifiOnly || state == NetworkState.UNMETERED)

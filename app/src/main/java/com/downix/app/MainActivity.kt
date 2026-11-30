@@ -9,7 +9,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.DisposableEffect
@@ -601,6 +603,25 @@ private fun MainScreen(
             ) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
         if (needed.isNotEmpty()) permissionLauncher.launch(needed.toTypedArray())
+    }
+
+    // Background downloads: once, when the first download is running, ask the system to leave Downix out of battery
+    // optimization (1DM / ADM do the same). Without it some phones (Samsung, Xiaomi...) cut the network of apps in
+    // the background after a while, and the download sits at "Connecting".
+    val anyActive = downloads.any { it.isActive }
+    LaunchedEffect(anyActive) {
+        if (!anyActive) return@LaunchedEffect
+        val prefs = context.getSharedPreferences("downix_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("battery_asked", false)) return@LaunchedEffect
+        val power = context.getSystemService(PowerManager::class.java) ?: return@LaunchedEffect
+        if (power.isIgnoringBatteryOptimizations(context.packageName)) return@LaunchedEffect
+        prefs.edit().putBoolean("battery_asked", true).apply()
+        delay(800)
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+            )
+        }
     }
 
     // The blur is switched on from the very same state that opens a popup, in the same frame (no waiting for the
