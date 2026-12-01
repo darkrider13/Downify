@@ -1478,8 +1478,10 @@ private fun DownloadCard(
                 }
             }
             if (item.isCompleted) {
-                Spacer(Modifier.width(8.dp))
-                Icon(DownixIcons.CheckCircle, null, tint = c.green, modifier = Modifier.size(24.dp))
+                // same 40 dp wide slot as the red cross button below, so the tick sits exactly above the cross
+                Box(Modifier.width(40.dp), contentAlignment = Alignment.Center) {
+                    Icon(DownixIcons.CheckCircle, null, tint = c.green, modifier = Modifier.size(24.dp))
+                }
             }
         }
 
