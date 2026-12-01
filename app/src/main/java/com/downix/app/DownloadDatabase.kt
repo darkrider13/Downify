@@ -205,6 +205,7 @@ data class DownloadItem(
     val peers: Int = 0,          // torrents: connected peers (live only)
     val seeds: Int = 0,          // torrents: connected seeds (live only)
     val peerTotal: Int = 0,      // torrents: peers known in the swarm (live only)
+    val seedTotal: Int = 0,      // torrents: seeds known in the swarm (live only)
     val infoHash: String? = null,   // torrents: the hash that identifies the torrent
     val folderRef: String? = null,  // multi-file torrents: their folder
     val seeding: SeedStats? = null, // finished torrent that is still being shared (live only)
@@ -262,6 +263,7 @@ private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null
             peers = live.peers,
             seeds = live.seeds,
             peerTotal = live.peerTotal,
+            seedTotal = live.seedTotal,
             infoHash = infoHash,
             folderRef = folderRef,
             seeding = seed,
@@ -478,11 +480,17 @@ class DownloadRepository private constructor(context: Context) {
     /** Files inside a torrent (null while its info has not arrived). */
     suspend fun torrentFiles(id: Long): List<TorrentFileInfo>? = withContext(Dispatchers.IO) { torrents.files(id) }
 
+    /** Trackers of a torrent with a status each (null while the torrent is not running in the engine). */
+    suspend fun torrentTrackers(id: Long): List<TorrentTrackerInfo>? = withContext(Dispatchers.IO) { torrents.trackers(id) }
+
     /** The user's file choice: these file indexes are downloaded, the rest are skipped. */
     fun applyTorrentSelection(id: Long, selected: Set<Int>) = torrents.applySelection(id, selected)
 
     /** Stops sharing a finished torrent (the saved files stay on the phone). */
     fun stopSeeding(id: Long) = torrents.stopSeeding(id)
+
+    /** Force recheck of a torrent's files (details popup). */
+    fun recheckTorrent(id: Long) = torrents.recheck(id)
 
     fun stopAllSeeding() = torrents.stopAllSeeding()
 

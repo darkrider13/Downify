@@ -90,6 +90,7 @@ data class DownloadUpdate(
     val peers: Int = 0,                // torrents only: connected peers
     val seeds: Int = 0,                // torrents only: connected seeds
     val peerTotal: Int = 0,            // torrents only: peers known in the swarm (connected + not connected)
+    val seedTotal: Int = 0,            // torrents only: seeds known in the swarm (connected + not connected)
     val folderRef: String? = null,     // torrents only, set when COMPLETED: folder of a multi-file torrent
     val resumable: Boolean? = null     // links only: can the server continue a half file? null = not known (yet)
 ) {

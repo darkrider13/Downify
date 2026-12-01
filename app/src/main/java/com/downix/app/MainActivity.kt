@@ -331,6 +331,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** Multi-file torrents that wait for "Choose files". */
     val torrentSelectionRequests = repo.torrentSelectionRequests
     suspend fun torrentFiles(id: Long): List<TorrentFileInfo>? = repo.torrentFiles(id)
+    suspend fun torrentTrackers(id: Long): List<TorrentTrackerInfo>? = repo.torrentTrackers(id)
     fun applyTorrentSelection(id: Long, selected: Set<Int>) {
         repo.applyTorrentSelection(id, selected)
         DownloadService.start(app)
@@ -406,6 +407,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Stops sharing a finished torrent (its saved files stay on the phone). */
     fun stopSeeding(id: Long) = repo.stopSeeding(id)
+    fun recheckTorrent(id: Long) = repo.recheckTorrent(id)
 
     /* ---------------------------- updates ---------------------------- */
 
@@ -922,8 +924,14 @@ private fun MainScreen(
                 vm.stopSeeding(detailsItem.id)
                 showToast("Stopped seeding")
             },
+            onRecheck = {
+                vm.recheckTorrent(detailsItem.id)
+                detailsId = null // the popup is its own window and would hide the toast
+                showToast("Checking files...")
+            },
             onChangeLink = { changeLinkItem = detailsItem },
-            loadFiles = { vm.torrentFiles(detailsItem.id) }
+            loadFiles = { vm.torrentFiles(detailsItem.id) },
+            loadTrackers = { vm.torrentTrackers(detailsItem.id) }
         )
     }
 

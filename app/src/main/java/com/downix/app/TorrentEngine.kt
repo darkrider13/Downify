@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.libtorrent4j.AddTorrentParams
+import org.libtorrent4j.AlertListener
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionHandle
 import org.libtorrent4j.SessionManager
@@ -41,6 +42,7 @@ import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
+import org.libtorrent4j.alerts.Alert
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -50,6 +52,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** One file inside a torrent (for the "Choose files" popup). [index] is the position inside the torrent. */
 data class TorrentFileInfo(val index: Int, val path: String, val size: Long, val selected: Boolean = true)
+
+/** One tracker of a torrent (Details > Info). [status] is "Working", "Updating", "Not working", "Waiting" or "" (unknown). */
+data class TorrentTrackerInfo(val url: String, val status: String)
 
 /** Torrent options from Settings (speed limits in KB/s, 0 = no limit). */
 data class TorrentSettings(
@@ -100,6 +105,7 @@ class TorrentEngine(
         @Volatile var queued = false       // paused by us because the "Active torrents" limit is reached
         @Volatile var spaceChecked = false // free space was checked once the size of the chosen files is known
         @Volatile var idleSince = 0L       // since when there is no speed and no peer (0 = not idle)
+        @Volatile var lastResumeSave = 0L  // when fresh resume data was last asked for (elapsedRealtime)
     }
 
     /** A finished torrent that keeps sharing (its files stay in the work folder until seeding stops). */
@@ -181,6 +187,23 @@ class TorrentEngine(
     fun stopSeeding(id: Long) {
         val s = seeders[id] ?: return
         endSeeding(s)
+    }
+
+    /**
+     * Force recheck: libtorrent reads every file again and compares each piece with the torrent's hashes, so broken or
+     * missing pieces are downloaded again. Works for running, paused and seeding torrents. Best effort (reflection).
+     */
+    fun recheck(id: Long) {
+        val e = entries[id]
+        if (e?.finishing == true) return
+        val hash = e?.hash ?: seeders[id]?.hash ?: return
+        scope.launch {
+            runCatching {
+                val handle = sessionRef?.find(hash)?.takeIf { it.isValid() } ?: return@runCatching
+                handle.javaClass.getMethod("forceRecheck").invoke(handle)
+                e?.idleSince = 0L
+            }
+        }
     }
 
     fun stopAllSeeding() {
@@ -273,8 +296,12 @@ class TorrentEngine(
                 } else {
                     entry.configured = false
                     val dir = workDir(id).also { it.mkdirs() }
-                    if (fileInfo != null) sm.download(fileInfo, dir)
-                    else sm.download(withTrackers(clean), dir, TorrentFlags.AUTO_MANAGED)
+                    // Saved resume data = libtorrent does not re-check every piece, so a restart is fast.
+                    // Anything wrong with it and we simply add the torrent the normal way.
+                    if (!addFromResume(sm, hash.toHex(), dir)) {
+                        if (fileInfo != null) sm.download(fileInfo, dir)
+                        else sm.download(withTrackers(clean), dir, TorrentFlags.AUTO_MANAGED)
+                    }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -293,6 +320,7 @@ class TorrentEngine(
                 sessionRef?.find(e.hash)?.takeIf { it.isValid() }?.let {
                     it.unsetFlags(TorrentFlags.AUTO_MANAGED)
                     it.pause()
+                    requestResumeSave(it)
                 }
             }
             publish(e, DownloadState.PAUSED)
@@ -314,7 +342,10 @@ class TorrentEngine(
             }
             delay(300) // let libtorrent let go of the files
             workDir(id).deleteRecursively()
-            (infoHash ?: e?.hash?.toHex() ?: seeder?.hash?.toHex())?.let { sourceFile(it).delete() }
+            (infoHash ?: e?.hash?.toHex() ?: seeder?.hash?.toHex())?.let {
+                sourceFile(it).delete()
+                resumeFile(it).delete()
+            }
             _updates.tryEmit(DownloadUpdate(id, DownloadState.CANCELED, e?.name ?: seeder?.name.orEmpty(), 0L, -1L))
         }
     }
@@ -346,6 +377,58 @@ class TorrentEngine(
         val info = handle.torrentFile() ?: return null
         val fs = info.files()
         return (0 until info.numFiles()).map { TorrentFileInfo(it, fs.filePath(it), fs.fileSize(it), it !in skipped) }
+    }
+
+    /**
+     * The trackers of a torrent with a short status each (null while the torrent is not known to the engine).
+     * Everything is read by reflection and best effort: if this libtorrent4j has other method names the status is
+     * just empty and only the address shows, it can never break a download.
+     */
+    fun trackers(id: Long): List<TorrentTrackerInfo>? {
+        val hash = entries[id]?.hash ?: seeders[id]?.hash ?: return null
+        val handle = sessionRef?.find(hash)?.takeIf { it.isValid() } ?: return null
+        val list = runCatching { handle.javaClass.getMethod("trackers").invoke(handle) as? List<*> }.getOrNull() ?: return null
+        return list.mapNotNull { t ->
+            if (t == null) return@mapNotNull null
+            val url = (callAny(t, "url") as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            TorrentTrackerInfo(url, trackerStatus(t))
+        }.distinctBy { it.url }
+    }
+
+    /** Calls a no-argument method by name, null when it does not exist or fails. */
+    private fun callAny(target: Any, name: String): Any? =
+        runCatching { target.javaClass.getMethod(name).invoke(target) }.getOrNull()
+
+    /** Looks for a value on the tracker endpoint itself, then on its first info-hash entry (the layout differs per version). */
+    private fun endpointValue(endpoint: Any, name: String): Any? {
+        callAny(endpoint, name)?.let { return it }
+        val hashes = callAny(endpoint, "infohashes") ?: callAny(endpoint, "infoHashes") ?: return null
+        val first = when (hashes) {
+            is Array<*> -> hashes.firstOrNull()
+            is List<*> -> hashes.firstOrNull()
+            else -> null
+        } ?: return null
+        return callAny(first, name)
+    }
+
+    private fun trackerStatus(tracker: Any): String {
+        val endpoints = (callAny(tracker, "endpoints") as? List<*>)?.filterNotNull() ?: return ""
+        if (endpoints.isEmpty()) return "Waiting"
+        var updating = false
+        var failed = false
+        var working = false
+        for (ep in endpoints) {
+            if (endpointValue(ep, "updating") == true) updating = true
+            val fails = (endpointValue(ep, "fails") as? Number)?.toInt() ?: 0
+            if (fails > 0) failed = true else working = true
+        }
+        return when {
+            working && !failed -> "Working"
+            updating -> "Updating"
+            working -> "Working"
+            failed -> "Not working"
+            else -> ""
+        }
     }
 
     /** Applies the user's choice ([selected] = indexes to download) and starts the torrent. */
@@ -442,6 +525,11 @@ class TorrentEngine(
                 val info = handle.torrentFile() // null until the torrent info (metadata) has arrived
                 val st = handle.status()
                 if (info != null && info.numFiles() > 0) {
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    if (nowMs - e.lastResumeSave >= RESUME_SAVE_MS) {
+                        e.lastResumeSave = nowMs
+                        requestResumeSave(handle)
+                    }
                     info.name()?.takeIf { it.isNotBlank() }?.let { e.name = it }
                     e.total = st.totalWanted()
                     e.done = st.totalWantedDone()
@@ -492,7 +580,8 @@ class TorrentEngine(
                     error = if (noPeers) NO_PEERS else null,
                     peers = st.numPeers(),
                     seeds = st.numSeeds(),
-                    peerTotal = swarmSize(st)
+                    peerTotal = swarmSize(st),
+                    seedTotal = swarmSeeds(st)
                 )
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -566,6 +655,7 @@ class TorrentEngine(
     ) {
         if (e.finishing) return
         e.finishing = true
+        resumeFile(e.hash.toHex()).delete() // the download is complete: nothing left to resume
         val fs = info.files()
         val files = (0 until info.numFiles()).filter { it !in e.skipped }.map { fs.filePath(it) to fs.fileSize(it) }
         e.total = files.sumOf { it.second }
@@ -604,6 +694,7 @@ class TorrentEngine(
                     workDir(e.id).deleteRecursively()
                     sourceFile(e.hash.toHex()).delete()
                 }
+                resumeFile(e.hash.toHex()).delete() // a late save answer may have written it again
                 _updates.tryEmit(
                     DownloadUpdate(
                         id = e.id,
@@ -847,8 +938,91 @@ class TorrentEngine(
 
     /* ------------------------------ helpers ------------------------------ */
 
+    /* ----------------------- resume data (fast restart) ----------------------- */
+    // libtorrent can give us a small "resume data" blob per torrent (which pieces are done, peers, trackers, the
+    // metadata of a magnet link). We keep it in filesDir/torrent-resume/<hash>.fastresume and hand it back when the
+    // torrent is added again after a pause or an app restart. Everything here is best effort: any failure means the
+    // torrent is added the old way (libtorrent checks the files itself), so it can never break a download.
+    // Reflection is used because the method names differ a little between libtorrent4j versions.
+
+    private fun resumeFile(hash: String) = File(appContext.filesDir, "torrent-resume/${hash.lowercase()}.fastresume")
+
+    /** Asks libtorrent for fresh resume data; the answer arrives later in [resumeListener]. */
+    private fun requestResumeSave(handle: TorrentHandle) {
+        runCatching { handle.javaClass.getMethod("saveResumeData").invoke(handle) }
+    }
+
+    /** Receives the resume data libtorrent made and writes it to disk (only for torrents that are still unfinished). */
+    private val resumeListener = object : AlertListener {
+        override fun types(): IntArray? = null // all alerts; we pick ours below
+
+        override fun alert(alert: Alert<*>) {
+            if (alert.javaClass.simpleName != "SaveResumeDataAlert") return
+            runCatching {
+                val handle = alert.javaClass.getMethod("handle").invoke(alert) ?: return
+                val hash = (handle.javaClass.getMethod("infoHash").invoke(handle) as Sha1Hash).toHex().lowercase()
+                // a torrent that finished or was cancelled meanwhile must not get its file back
+                if (entries.values.none { it.hash.toHex().equals(hash, true) && !it.finishing }) return
+                val params = alert.javaClass.getMethod("params").invoke(alert) ?: return
+                val bytes = resumeBytes(params) ?: return
+                val file = resumeFile(hash)
+                file.parentFile?.mkdirs()
+                val tmp = File(file.parentFile, file.name + ".tmp")
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(file)) {
+                    file.delete()
+                    tmp.renameTo(file)
+                }
+            }
+        }
+    }
+
+    /** The bencoded resume data of an AddTorrentParams object (null when this libtorrent4j has no such method). */
+    private fun resumeBytes(params: Any): ByteArray? {
+        val cls = params.javaClass
+        for (m in cls.methods) {
+            if (m.parameterCount == 0 && m.returnType == ByteArray::class.java && m.name.contains("resume", true)) {
+                runCatching { (m.invoke(params) as? ByteArray)?.takeIf { it.isNotEmpty() } }.getOrNull()?.let { return it }
+            }
+        }
+        for (m in cls.methods) { // a static helper: AddTorrentParams.writeResumeData...(params)
+            if (java.lang.reflect.Modifier.isStatic(m.modifiers) && m.parameterCount == 1 &&
+                m.parameterTypes[0] == cls && m.returnType == ByteArray::class.java && m.name.contains("resume", true)
+            ) {
+                runCatching { (m.invoke(null, params) as? ByteArray)?.takeIf { it.isNotEmpty() } }.getOrNull()?.let { return it }
+            }
+        }
+        return runCatching {
+            val entry = cls.getMethod("writeResumeData").invoke(params)
+            (entry.javaClass.getMethod("bencode").invoke(entry) as? ByteArray)?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    /** Adds the torrent from its saved resume data. false = no usable data, the caller adds it the normal way. */
+    private fun addFromResume(sm: SessionManager, hash: String, dir: File): Boolean = runCatching {
+        val file = resumeFile(hash)
+        if (!file.exists()) return false
+        val bytes = file.readBytes()
+        val reader = AddTorrentParams::class.java.methods.firstOrNull {
+            java.lang.reflect.Modifier.isStatic(it.modifiers) && it.parameterCount == 1 &&
+                it.parameterTypes[0] == ByteArray::class.java &&
+                it.returnType == AddTorrentParams::class.java && it.name.contains("resume", true)
+        } ?: return false
+        val params = reader.invoke(null, bytes) as? AddTorrentParams ?: return false
+        params.javaClass.getMethod("savePath", String::class.java).invoke(params, dir.absolutePath)
+        val swigSession = sm.javaClass.getMethod("swig").invoke(sm)
+        val swigParams = params.javaClass.getMethod("swig").invoke(params)
+        swigSession.javaClass.methods.first { it.name == "async_add_torrent" && it.parameterCount == 1 }
+            .invoke(swigSession, swigParams)
+        true
+    }.getOrElse {
+        resumeFile(hash).delete() // unreadable: do not trust it next time either
+        false
+    }
+
     private fun session(): SessionManager = synchronized(lock) {
         sessionRef ?: SessionManager().also {
+            it.addListener(resumeListener)
             it.start()
             runCatching { applySessionSettings(it, config) }
             sessionRef = it
@@ -870,6 +1044,13 @@ class TorrentEngine(
         return maxOf(connected, listed, tracker)
     }
 
+    /** Seeds known in the swarm: connected + waiting in the list, or the tracker's number, whichever is bigger. */
+    private fun swarmSeeds(st: Any): Int {
+        fun num(name: String): Int = runCatching { (st.javaClass.getMethod(name).invoke(st) as Number).toInt() }
+            .getOrDefault(0).coerceAtLeast(0)
+        return maxOf(num("numSeeds"), num("listSeeds"), num("numComplete"))
+    }
+
     private fun publish(
         e: Entry,
         state: DownloadState,
@@ -877,7 +1058,8 @@ class TorrentEngine(
         error: String? = null,
         peers: Int = 0,
         seeds: Int = 0,
-        peerTotal: Int = 0
+        peerTotal: Int = 0,
+        seedTotal: Int = 0
     ) {
         _updates.tryEmit(
             DownloadUpdate(
@@ -890,7 +1072,8 @@ class TorrentEngine(
                 error = error,
                 peers = peers,
                 seeds = seeds,
-                peerTotal = peerTotal
+                peerTotal = peerTotal,
+                seedTotal = seedTotal
             )
         )
     }
@@ -935,6 +1118,7 @@ class TorrentEngine(
         /** Shown on a running torrent that has had no peer and no speed for a while. */
         const val NO_PEERS = "No peers found"
         private const val NO_PEERS_MS = 90_000L
+        private const val RESUME_SAVE_MS = 30_000L // how often resume data of running torrents is refreshed
 
         /** List of the files a finished multi-file torrent saved in the public Downloads (one uri per line). */
         fun savedList(context: Context, id: Long) = File(context.applicationContext.filesDir, "torrent-saved/$id.txt")

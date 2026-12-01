@@ -311,8 +311,10 @@ internal fun DetailsDialog(
     onDeleteFile: () -> Unit,
     onOpenFolder: () -> Unit = {},
     onStopSeeding: () -> Unit = {},
+    onRecheck: () -> Unit = {},
     onChangeLink: () -> Unit = {},
-    loadFiles: suspend () -> List<TorrentFileInfo>? = { null }
+    loadFiles: suspend () -> List<TorrentFileInfo>? = { null },
+    loadTrackers: suspend () -> List<TorrentTrackerInfo>? = { null }
 ) {
     GlassBottomSheet(onDismiss = onClose, title = "Details", instant = true) {
         val context = androidx.compose.ui.platform.LocalContext.current
@@ -400,6 +402,15 @@ internal fun DetailsDialog(
             DetailTabs(tabs, tabIndex) { tab = it }
             Spacer(Modifier.height(4.dp))
         }
+        // Trackers change while the torrent runs: refresh them every few seconds, but only while the Info tab is open.
+        val infoOpen = item.isTorrent && tabs[tabIndex] == "Info"
+        val trackers by produceState<List<TorrentTrackerInfo>?>(null, item.id, infoOpen) {
+            if (!infoOpen) return@produceState
+            while (true) {
+                value = loadTrackers()
+                kotlinx.coroutines.delay(3000)
+            }
+        }
         val screenH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
         val bodyHeight = (screenH * 0.40f).dp.coerceIn(220.dp, 380.dp)
         androidx.compose.runtime.key(tabs[tabIndex]) {
@@ -423,7 +434,7 @@ internal fun DetailsDialog(
                 when (tabs[tabIndex]) {
                     // Same scrolling feel as the download cards: a lazy list whose rows fade and shrink at the edges.
                     "Files" -> fileList?.let { TorrentFileList(it) }
-                    "Info" -> DetailLazyList(torrentInfoRows(item))
+                    "Info" -> DetailLazyList(torrentInfoRows(item, trackers))
                     else -> DetailLazyList(
                         buildList<@Composable () -> Unit> {
                             if (!item.isTorrent || !item.url.startsWith(TorrentEngine.FILE_PREFIX)) {
@@ -465,6 +476,11 @@ internal fun DetailsDialog(
         Spacer(Modifier.height(14.dp))
         if (item.seeding != null) {
             PillButton("Stop seeding", onClick = onStopSeeding, modifier = Modifier.fillMaxWidth(), primary = false)
+            Spacer(Modifier.height(10.dp))
+        }
+        // Force recheck: running, paused or seeding torrents (a finished torrent that is not shared has nothing to check)
+        if (item.isTorrent && (!item.isCompleted || item.seeding != null) && item.state != DownloadState.CANCELED) {
+            PillButton("Recheck files", onClick = onRecheck, modifier = Modifier.fillMaxWidth(), primary = false)
             Spacer(Modifier.height(10.dp))
         }
         if (item.isFolderTorrent) {
@@ -516,16 +532,27 @@ private fun DetailTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Uni
     }
 }
 
-/** Torrent tab "Info": type, hash, peers and seeds, sharing numbers (one entry per row). */
-private fun torrentInfoRows(item: DownloadItem): List<@Composable () -> Unit> = buildList {
+/** Torrent tab "Info": type, hash, seeds and peers (separate), speed + time left, sharing numbers, trackers. */
+private fun torrentInfoRows(item: DownloadItem, trackers: List<TorrentTrackerInfo>?): List<@Composable () -> Unit> = buildList {
     add { DetailRow("Type", if (item.url.startsWith(TorrentEngine.FILE_PREFIX)) "Torrent (.torrent file)" else "Torrent (magnet link)") }
     item.infoHash?.takeIf { it.isNotBlank() }?.let { add { DetailRow("Info hash", it, maxLines = 2) } }
     if (item.state == DownloadState.DOWNLOADING && item.savingPercent < 0) {
+        // libtorrent counts seeds inside "peers", so the downloaders (peers that are not seeds) are the difference.
+        val seedsNow = item.seeds
+        val peersNow = (item.peers - item.seeds).coerceAtLeast(0)
+        val seedsAll = maxOf(item.seedTotal, seedsNow)
+        val peersAll = maxOf(item.peerTotal - seedsAll, peersNow)
+        add { DetailRow("Seeds", "$seedsNow connected" + if (seedsAll > seedsNow) " · $seedsAll in swarm" else "") }
+        add { DetailRow("Peers", "$peersNow connected" + if (peersAll > peersNow) " · $peersAll in swarm" else "") }
         add {
-            DetailRow(
-                "Connections",
-                (if (item.peerTotal > item.peers) "${item.peers} of ${item.peerTotal} peers" else "${item.peers} peers") + ", ${item.seeds} seeds"
-            )
+            Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatTile(DownixIcons.Gauge, "Speed", formatSpeed(item.speedBytesPerSec), Modifier.weight(1f))
+                StatTile(
+                    DownixIcons.Clock, "Time left",
+                    if (item.etaSeconds >= 0) formatEta(item.etaSeconds) else "Calculating...",
+                    Modifier.weight(1f)
+                )
+            }
         }
     }
     item.seeding?.let { seed ->
@@ -535,6 +562,16 @@ private fun torrentInfoRows(item: DownloadItem): List<@Composable () -> Unit> = 
                 "Seeding",
                 "$text\nRatio ${"%.2f".format(seed.ratio)}, ${formatBytes(seed.uploaded)} shared, ${seed.peers} peers"
             )
+        }
+    }
+    if (trackers != null) {
+        if (trackers.isEmpty()) {
+            add { DetailRow("Trackers", "None (peers are found with DHT only)") }
+        } else {
+            add { DetailRow("Trackers", "${trackers.size} in total", maxLines = 1) }
+            for (t in trackers) {
+                add { DetailRow(if (t.status.isBlank()) "Tracker" else "Tracker · ${t.status}", t.url, maxLines = 2) }
+            }
         }
     }
 }
