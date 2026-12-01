@@ -165,6 +165,7 @@ Torrent data is first downloaded into a private folder and copied to your downlo
 | Download / upload speed limit | Speed cap for all torrents together |
 | DHT | Find peers without a tracker |
 | Seed after download | Keep sharing a finished torrent, stopping at a ratio or time limit |
+| Seed only on Wi-Fi | Sharing pauses on mobile data and continues by itself on Wi-Fi (on by default) |
 | Updates | Check for a new version of Downix |
 
 ---
