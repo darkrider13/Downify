@@ -130,6 +130,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -373,68 +375,100 @@ internal fun Modifier.fadeAtListEdges(state: LazyListState, key: Any, reach: Flo
     }
 }
 
+private val EDGE_CURVE = floatArrayOf(1f, 0.92f, 0.72f, 0.42f, 0.16f, 0f)
+
 /**
- * Soft fade at the top and bottom edge of a scrolling list, for Day and Night alike.
- * The cards themselves are faded out with a gradient mask (not covered by a coloured strip), so they melt
- * into whatever background is behind them. The top fade appears only once the list is scrolled away from the
- * start, the bottom fade only while more cards wait below; both grow smoothly with the scroll position and are
- * read only while drawing, so scrolling never recomposes anything.
+ * Draws the content with a soft top / bottom fade (gradient mask) WITHOUT one big offscreen layer.
+ * The old way put the WHOLE scrolling area into an offscreen buffer that was redrawn on every scroll frame
+ * (heavy on mid-range phones: this was the main reason scrolling felt "sticky"). Now the middle part is drawn
+ * normally and only the two thin edge strips get a small offscreen layer with the mask. Same look, far less
+ * GPU work. Strip edges are rounded to whole pixels, so there is no seam between the parts.
+ */
+private fun androidx.compose.ui.graphics.drawscope.ContentDrawScope.drawWithEdgeMask(
+    topPx: Float,
+    bottomPx: Float,
+    topStrength: Float,
+    bottomStrength: Float
+) {
+    val scope = this
+    val w = size.width
+    val h = size.height
+    val topH = if (topStrength > 0.001f) kotlin.math.round(topPx).coerceIn(0f, h) else 0f
+    val botH = if (bottomStrength > 0.001f) kotlin.math.round(bottomPx).coerceIn(0f, h - topH) else 0f
+    if (topH <= 0f && botH <= 0f) {
+        drawContent()
+        return
+    }
+    fun faded(strength: Float, a: Float) = Color.Black.copy(alpha = 1f - strength * (1f - a))
+
+    // middle: plain drawing, no extra layer
+    clipRect(0f, topH, w, h - botH) { scope.drawContent() }
+
+    if (topH > 0f) {
+        clipRect(0f, 0f, w, topH) {
+            drawIntoCanvas {
+                it.saveLayer(androidx.compose.ui.geometry.Rect(0f, 0f, w, topH), androidx.compose.ui.graphics.Paint())
+            }
+            scope.drawContent()
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = EDGE_CURVE.reversed().map { faded(topStrength, it) },
+                    startY = 0f,
+                    endY = topH
+                ),
+                size = Size(w, topH),
+                blendMode = BlendMode.DstIn
+            )
+            drawIntoCanvas { it.restore() }
+        }
+    }
+    if (botH > 0f) {
+        clipRect(0f, h - botH, w, h) {
+            drawIntoCanvas {
+                it.saveLayer(androidx.compose.ui.geometry.Rect(0f, h - botH, w, h), androidx.compose.ui.graphics.Paint())
+            }
+            scope.drawContent()
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = EDGE_CURVE.map { faded(bottomStrength, it) },
+                    startY = h - botH,
+                    endY = h
+                ),
+                topLeft = Offset(0f, h - botH),
+                size = Size(w, botH),
+                blendMode = BlendMode.DstIn
+            )
+            drawIntoCanvas { it.restore() }
+        }
+    }
+}
+
+/**
+ * Soft fade at the top and bottom edge of a scrolling lazy list, for Day and Night alike.
+ * The top fade appears only once the list is scrolled away from the start, the bottom fade only while more
+ * cards wait below. Read only while drawing, so scrolling never recomposes anything.
  */
 internal fun Modifier.listEdgeFade(
     state: LazyListState,
     top: Dp = 30.dp,
     bottom: Dp = 120.dp
-): Modifier = this
-    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-    .drawWithContent {
-        drawContent()
-        val topPx = top.toPx()
-        val bottomPx = bottom.toPx()
-        val ramp = 48.dp.toPx() // how far a card must travel past the edge for the fade to be at full strength
-        val info = state.layoutInfo
-
-        val topStrength =
-            if (state.firstVisibleItemIndex > 0) 1f
-            else (state.firstVisibleItemScrollOffset / ramp).coerceIn(0f, 1f)
-
-        val last = info.visibleItemsInfo.lastOrNull()
-        val bottomStrength =
-            if (last == null) 0f
-            else if (last.index < info.totalItemsCount - 1) 1f
-            else {
-                val contentEnd = (last.offset + last.size).toFloat()
-                val restLine = (info.viewportEndOffset - info.afterContentPadding).toFloat()
-                ((contentEnd - restLine) / ramp).coerceIn(0f, 1f)
-            }
-
-        // Smooth (ease-like) alpha curve: 1 = keep the card, 0 = fully faded
-        val curve = floatArrayOf(1f, 0.92f, 0.72f, 0.42f, 0.16f, 0f)
-        fun faded(strength: Float, a: Float) = Color.Black.copy(alpha = 1f - strength * (1f - a))
-
-        if (topStrength > 0.001f) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = curve.reversed().map { faded(topStrength, it) },
-                    startY = 0f,
-                    endY = topPx
-                ),
-                size = Size(size.width, topPx),
-                blendMode = BlendMode.DstIn
-            )
+): Modifier = this.drawWithContent {
+    val ramp = 48.dp.toPx() // how far a card must travel past the edge for the fade to be at full strength
+    val info = state.layoutInfo
+    val topStrength =
+        if (state.firstVisibleItemIndex > 0) 1f
+        else (state.firstVisibleItemScrollOffset / ramp).coerceIn(0f, 1f)
+    val last = info.visibleItemsInfo.lastOrNull()
+    val bottomStrength =
+        if (last == null) 0f
+        else if (last.index < info.totalItemsCount - 1) 1f
+        else {
+            val contentEnd = (last.offset + last.size).toFloat()
+            val restLine = (info.viewportEndOffset - info.afterContentPadding).toFloat()
+            ((contentEnd - restLine) / ramp).coerceIn(0f, 1f)
         }
-        if (bottomStrength > 0.001f) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = curve.map { faded(bottomStrength, it) },
-                    startY = size.height - bottomPx,
-                    endY = size.height
-                ),
-                topLeft = Offset(0f, size.height - bottomPx),
-                size = Size(size.width, bottomPx),
-                blendMode = BlendMode.DstIn
-            )
-        }
-    }
+    drawWithEdgeMask(top.toPx(), bottom.toPx(), topStrength, bottomStrength)
+}
 
 /**
  * Same soft top / bottom edge fade as [listEdgeFade], for a normal scrolling Column (Settings page).
@@ -445,41 +479,12 @@ internal fun Modifier.scrollEdgeFade(
     state: androidx.compose.foundation.ScrollState,
     top: Dp = 28.dp,
     bottom: Dp = 90.dp
-): Modifier = this
-    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-    .drawWithContent {
-        drawContent()
-        val topPx = top.toPx()
-        val bottomPx = bottom.toPx()
-        val ramp = 48.dp.toPx()
-        val topStrength = (state.value / ramp).coerceIn(0f, 1f)
-        val bottomStrength = ((state.maxValue - state.value) / ramp).coerceIn(0f, 1f)
-        val curve = floatArrayOf(1f, 0.92f, 0.72f, 0.42f, 0.16f, 0f)
-        fun faded(strength: Float, a: Float) = Color.Black.copy(alpha = 1f - strength * (1f - a))
-        if (topStrength > 0.001f) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = curve.reversed().map { faded(topStrength, it) },
-                    startY = 0f,
-                    endY = topPx
-                ),
-                size = Size(size.width, topPx),
-                blendMode = BlendMode.DstIn
-            )
-        }
-        if (bottomStrength > 0.001f) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = curve.map { faded(bottomStrength, it) },
-                    startY = size.height - bottomPx,
-                    endY = size.height
-                ),
-                topLeft = Offset(0f, size.height - bottomPx),
-                size = Size(size.width, bottomPx),
-                blendMode = BlendMode.DstIn
-            )
-        }
-    }
+): Modifier = this.drawWithContent {
+    val ramp = 48.dp.toPx()
+    val topStrength = (state.value / ramp).coerceIn(0f, 1f)
+    val bottomStrength = ((state.maxValue - state.value) / ramp).coerceIn(0f, 1f)
+    drawWithEdgeMask(top.toPx(), bottom.toPx(), topStrength, bottomStrength)
+}
 
 /** WHITE button surface: the default look for normal actions. */
 internal fun Modifier.whiteButton(shape: Shape = CircleShape): Modifier = composed {

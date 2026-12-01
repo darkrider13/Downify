@@ -1817,7 +1817,8 @@ internal fun GlassProgress(
     val c = Downix.colors
     val animated by animateFloatAsState(progress, tween(500, easing = LinearOutSlowInEasing), label = "progress")
     val shownColor by animateColorAsState(color, tween(380, easing = FastOutSlowInEasing), label = "barColor")
-    val x = if (indeterminate) {
+    // the endless sweep stops while a popup is open (the screen behind is blurred; a moving bar would force a re-blur every frame)
+    val x = if (indeterminate && active && PopupLayers.count == 0) {
         val sweep = rememberInfiniteTransition(label = "sweep")
         sweep.animateFloat(
             initialValue = 0f,
