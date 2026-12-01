@@ -535,6 +535,8 @@ private fun MainScreen(
     var confirmClear by remember { mutableStateOf(false) }
     // Cards that are playing their "going away" animation; the real delete runs when it ends.
     var removing by remember { mutableStateOf(setOf<Long>()) }
+    // Cards already faded out: hidden from the list in one frame, then really deleted in the background.
+    var hidden by remember { mutableStateOf(setOf<Long>()) }
     val bulkScope = rememberCoroutineScope()
     val selecting = selected.isNotEmpty()
     LaunchedEffect(filter, query) { selected = emptySet() }
@@ -542,6 +544,7 @@ private fun MainScreen(
         val ids = visible.map { it.id }.toSet()
         if (!ids.containsAll(selected)) selected = selected intersect ids
         if (!ids.containsAll(removing)) removing = removing intersect ids
+        if (!ids.containsAll(hidden)) hidden = hidden intersect ids
     }
     LaunchedEffect(selected) { if (selected.isEmpty()) confirmBulk = false }
     BackHandler(enabled = selecting) { selected = emptySet() }
@@ -744,17 +747,18 @@ private fun MainScreen(
                         val minCardPx = with(density) { 96.dp.roundToPx() }
                         val cardPx = ((areaPx - gapPx * 4) / 5).coerceAtLeast(minCardPx)
                         val cardHeight = with(density) { cardPx.toDp() }
+                        val shownList = remember(visible, hidden) { if (hidden.isEmpty()) visible else visible.filter { it.id !in hidden } }
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 100.dp),
-                            verticalArrangement = Arrangement.spacedBy(0.dp) // the 10 dp gap now lives inside each card so it collapses with it
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(visible, key = { it.id }, contentType = { "download" }) { item ->
+                            items(shownList, key = { it.id }, contentType = { "download" }) { item ->
                                 val leaving = item.id in removing
                                 DownloadCard(
                                     modifier = Modifier
-                                        .animateItemPlacement(tween(280, easing = FastOutSlowInEasing))
+                                        .animateItemPlacement(tween(260, easing = FastOutSlowInEasing))
                                         .fadeAtListEdges(listState, item.id),
                                     item = item,
                                     cardHeight = cardHeight,
@@ -1023,7 +1027,9 @@ private fun MainScreen(
                     selected = emptySet()
                     confirmBulk = false
                     bulkScope.launch {
-                        delay(340) // let the cards finish fading and collapsing, then the rows really go (no jump)
+                        delay(200) // cards finish fading in place, then all rows leave the list together
+                        hidden = hidden + ids
+                        removing = removing - ids.toSet()
                         vm.removeMany(ids)
                     }
                 },
@@ -1034,9 +1040,11 @@ private fun MainScreen(
                     selected = emptySet()
                     confirmBulk = false
                     bulkScope.launch {
-                        delay(340)
+                        delay(200)
+                        hidden = hidden + ids
+                        removing = removing - ids.toSet()
                         vm.deleteManyWithFiles(ids) {
-                            removing = removing - ids.toSet()
+                            hidden = hidden - ids.toSet() // a card whose file could not be deleted stays visible
                             if (it != "${ids.size} deleted") showToast(it)
                         }
                     }
@@ -1459,21 +1467,14 @@ private fun DownloadCard(
         label = "selectScale"
     )
     val tint by animateFloatAsState(if (selected) 1f else 0f, tween(160, easing = FastOutSlowInEasing), label = "selectTint")
-    // Delete = one smooth motion: the card fades and shrinks a little (160 ms) while its row collapses
-    // (260 ms, starting a moment later) so the cards below glide up together. No jump when the row is really removed.
-    val gone by animateFloatAsState(if (removing) 1f else 0f, tween(160, easing = FastOutLinearInEasing), label = "cardGone")
-    val collapse by animateFloatAsState(if (removing) 1f else 0f, tween(260, delayMillis = 70, easing = FastOutSlowInEasing), label = "cardCollapse")
-    val gapPx = with(LocalDensity.current) { 10.dp.roundToPx() }
+    // Delete, step 1: the card fades and shrinks a little in place (180 ms). Step 2 (in the screen): the row is taken
+    // out of the list in one go and the cards below glide up with ONE placement animation. Nothing else moves
+    // meanwhile, so there is no shaking.
+    val gone by animateFloatAsState(if (removing) 1f else 0f, tween(180, easing = FastOutLinearInEasing), label = "cardGone")
     Column(
         modifier
             .fillMaxWidth()
-            .layout { measurable, constraints ->
-                // the card keeps its fixed height; only the row it occupies (card + 10 dp gap) shrinks while deleting
-                val h = heightNow.roundToPx()
-                val placeable = measurable.measure(constraints.copy(minHeight = h, maxHeight = h))
-                val rowH = ((h + gapPx) * (1f - collapse)).roundToInt()
-                layout(placeable.width, rowH) { placeable.place(0, 0) }
-            }
+            .height(heightNow)
             .graphicsLayer {
                 val k = selScale * (1f - 0.05f * gone)
                 scaleX = k
