@@ -30,6 +30,7 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.LinearEasing
@@ -65,6 +66,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -496,20 +500,26 @@ private fun MainScreen(
     var filesDialogId by remember { mutableStateOf<Long?>(null) } // torrent waiting for "Choose files"
     var magnetInitial by remember { mutableStateOf("") }
     var menuOpen by rememberSaveable { mutableStateOf(false) }
+    // Messages drop down from the top like a small island (see DownixIsland) instead of a toast above the + button.
     var toastText by remember { mutableStateOf<String?>(null) }
-    var lastToast by remember { mutableStateOf("") }
     var toastTick by remember { mutableStateOf(0) }
     val showToast: (String) -> Unit = { message ->
-        lastToast = message
         toastText = message
         toastTick++
     }
-    // The toast hides itself after 2.6 s (a new message restarts the timer).
     LaunchedEffect(toastTick) {
         if (toastTick > 0) {
-            delay(2600)
+            delay(2400)
             toastText = null
         }
+    }
+    // messages from helper functions (open / share / copy failures) reach the same island
+    DisposableEffect(Unit) {
+        DownixMessages.sink = { message ->
+            toastText = message
+            toastTick++
+        }
+        onDispose { DownixMessages.sink = null }
     }
     val clipboardManager = LocalClipboardManager.current
     var addInitial by remember { mutableStateOf("") }
@@ -738,7 +748,7 @@ private fun MainScreen(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 100.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                            verticalArrangement = Arrangement.spacedBy(0.dp) // the 10 dp gap now lives inside each card so it collapses with it
                         ) {
                             items(visible, key = { it.id }, contentType = { "download" }) { item ->
                                 val leaving = item.id in removing
@@ -819,18 +829,11 @@ private fun MainScreen(
             )
         }
 
-        // drawn last, so a message is visible above the Settings screen too
-        AnimatedVisibility(
-            visible = toastText != null,
-            enter = EnterTransition.None,
-            exit = ExitTransition.None,
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .navigationBarsPadding()
-                .padding(start = 16.dp, end = 84.dp, bottom = 22.dp)
-        ) {
-            DownixToast(text = toastText ?: lastToast)
-        }
+        // drawn last, in its own window, so it is visible above the Settings screen and the popups too
+        DownixIsland(
+            text = toastText,
+            topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+        )
 
         // Start-up: until the list is read from the database the screen stays one plain solid colour
         // (same as the launch splash), so there is no half-drawn background flash. Then everything shows at once.
@@ -1020,7 +1023,7 @@ private fun MainScreen(
                     selected = emptySet()
                     confirmBulk = false
                     bulkScope.launch {
-                        delay(260) // let the cards finish fading out, then the rows really go and the rest glide up
+                        delay(340) // let the cards finish fading and collapsing, then the rows really go (no jump)
                         vm.removeMany(ids)
                     }
                 },
@@ -1031,7 +1034,7 @@ private fun MainScreen(
                     selected = emptySet()
                     confirmBulk = false
                     bulkScope.launch {
-                        delay(260)
+                        delay(340)
                         vm.deleteManyWithFiles(ids) {
                             removing = removing - ids.toSet()
                             if (it != "${ids.size} deleted") showToast(it)
@@ -1446,25 +1449,35 @@ private fun DownloadCard(
     // Avg speed / Time taken are no longer on the card: they live in the Details popup, so every card has the same height
     val heightNow = cardHeight
     // 0 -> 1 while selection mode turns on: the checkbox slot grows, the box fades and scales in, all together
-    val sel by animateFloatAsState(if (selectionMode) 1f else 0f, tween(240, easing = FastOutSlowInEasing), label = "selectMode")
-    val borderAlpha by animateFloatAsState(if (selected) 0.9f else 0f, tween(200, easing = FastOutSlowInEasing), label = "selectBorder")
+    val sel by animateFloatAsState(if (selectionMode) 1f else 0f, tween(200, easing = FastOutSlowInEasing), label = "selectMode")
+    val showBox by remember { derivedStateOf { sel > 0.001f } }
+    val borderAlpha by animateFloatAsState(if (selected) 0.9f else 0f, tween(160, easing = FastOutSlowInEasing), label = "selectBorder")
     // Selected card sinks a little (springy), gets a soft tint; a deleted card slides out, shrinks and fades.
     val selScale by animateFloatAsState(
-        if (selected && !removing) 0.975f else 1f,
-        spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
+        if (selected && !removing) 0.98f else 1f,
+        tween(160, easing = FastOutSlowInEasing),
         label = "selectScale"
     )
-    val tint by animateFloatAsState(if (selected) 1f else 0f, tween(220, easing = FastOutSlowInEasing), label = "selectTint")
-    val gone by animateFloatAsState(if (removing) 1f else 0f, tween(240, easing = CubicBezierEasing(0.4f, 0f, 1f, 1f)), label = "cardGone")
+    val tint by animateFloatAsState(if (selected) 1f else 0f, tween(160, easing = FastOutSlowInEasing), label = "selectTint")
+    // Delete = one smooth motion: the card fades and shrinks a little (160 ms) while its row collapses
+    // (260 ms, starting a moment later) so the cards below glide up together. No jump when the row is really removed.
+    val gone by animateFloatAsState(if (removing) 1f else 0f, tween(160, easing = FastOutLinearInEasing), label = "cardGone")
+    val collapse by animateFloatAsState(if (removing) 1f else 0f, tween(260, delayMillis = 70, easing = FastOutSlowInEasing), label = "cardCollapse")
+    val gapPx = with(LocalDensity.current) { 10.dp.roundToPx() }
     Column(
         modifier
             .fillMaxWidth()
-            .height(heightNow)
+            .layout { measurable, constraints ->
+                // the card keeps its fixed height; only the row it occupies (card + 10 dp gap) shrinks while deleting
+                val h = heightNow.roundToPx()
+                val placeable = measurable.measure(constraints.copy(minHeight = h, maxHeight = h))
+                val rowH = ((h + gapPx) * (1f - collapse)).roundToInt()
+                layout(placeable.width, rowH) { placeable.place(0, 0) }
+            }
             .graphicsLayer {
-                val k = selScale * (1f - 0.08f * gone)
+                val k = selScale * (1f - 0.05f * gone)
                 scaleX = k
                 scaleY = k
-                translationX = size.width * 0.18f * gone
                 alpha = 1f - gone
             }
             .pressable(
@@ -1474,16 +1487,35 @@ private fun DownloadCard(
             )
             .glass(cardShape)
             .drawBehind { if (tint > 0.01f) drawRect(c.text.copy(alpha = 0.07f * tint)) }
-            .then(if (borderAlpha > 0.01f) Modifier.border(1.5.dp, c.text.copy(alpha = borderAlpha), cardShape) else Modifier)
+            .drawWithContent {
+                drawContent()
+                if (borderAlpha > 0.01f) {
+                    val w = 1.5.dp.toPx()
+                    drawRoundRect(
+                        color = c.text.copy(alpha = borderAlpha),
+                        topLeft = androidx.compose.ui.geometry.Offset(w / 2, w / 2),
+                        size = androidx.compose.ui.geometry.Size(size.width - w, size.height - w),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(16.dp.toPx() - w / 2),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(w)
+                    )
+                }
+            }
             .padding(start = 12.dp, top = 12.dp, end = 8.dp, bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)
     ) {
         // Row 1: file tile, name, status
         Row(verticalAlignment = Alignment.CenterVertically) {
             // checkbox (22) + gap (10) = 32 dp slot that opens smoothly instead of popping in
-            Box(Modifier.width(32.dp * sel), contentAlignment = Alignment.CenterStart) {
+            // the width is changed in the layout phase only, so opening it never recomposes the card
+            Box(
+                Modifier.layout { measurable, constraints ->
+                    val p = measurable.measure(constraints.copy(minWidth = 0))
+                    layout((32.dp.roundToPx() * sel).roundToInt(), p.height) { p.place(0, 0) }
+                },
+                contentAlignment = Alignment.CenterStart
+            ) {
                 // not even composed while selection mode is off (it has 4 animations of its own per card)
-                if (sel > 0.001f) {
+                if (showBox) {
                     DownixCheckbox(
                         selected,
                         Modifier

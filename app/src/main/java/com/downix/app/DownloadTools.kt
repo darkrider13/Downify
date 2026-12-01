@@ -842,7 +842,7 @@ internal fun copyFileName(context: Context, fileName: String) {
     clipboard.setPrimaryClip(ClipData.newPlainText("Downix file name", fileName))
     // Android 13+ shows its own "copied" confirmation.
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-        Toast.makeText(context, "File name copied", Toast.LENGTH_SHORT).show()
+        DownixMessages.show(context, "File name copied")
     }
 }
 
@@ -876,10 +876,10 @@ internal fun launchExternal(context: Context, intent: Intent, failText: String, 
         }
         true
     } catch (e: ActivityNotFoundException) {
-        Toast.makeText(context, noAppText, Toast.LENGTH_SHORT).show()
+        DownixMessages.show(context, noAppText)
         false
     } catch (e: Exception) {
-        Toast.makeText(context, failText, Toast.LENGTH_SHORT).show()
+        DownixMessages.show(context, failText)
         false
     }
 }
@@ -911,7 +911,7 @@ internal fun shareDownloaded(context: Context, item: DownloadItem, onMessage: (S
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(path))
         }
     } catch (e: Exception) {
-        Toast.makeText(context, "Can't share this file", Toast.LENGTH_SHORT).show()
+        DownixMessages.show(context, "Can't share this file")
         return
     }
     val type = savedMime(context, uri, item.fileName)
@@ -956,7 +956,7 @@ internal fun openSavedFile(context: Context, savedUri: String?, fileName: String
             "No app found to open this file"
         )
     } catch (e: Exception) {
-        Toast.makeText(context, "Can't open this file", Toast.LENGTH_SHORT).show()
+        DownixMessages.show(context, "Can't open this file")
     }
 }
 
