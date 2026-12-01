@@ -344,8 +344,8 @@ internal fun DetailsDialog(
             val inline = mapOf(
                 "copyName" to androidx.compose.foundation.text.InlineTextContent(
                     androidx.compose.ui.text.Placeholder(
-                        width = 30.sp,
-                        height = 24.sp,
+                        width = 20.sp,
+                        height = 18.sp,
                         placeholderVerticalAlign = androidx.compose.ui.text.PlaceholderVerticalAlign.Center
                     )
                 ) {
@@ -363,7 +363,7 @@ internal fun DetailsDialog(
                             if (showTick) DownixIcons.Check else DownixIcons.Copy,
                             contentDescription = if (showTick) "File name copied" else "Copy file name",
                             tint = if (showTick) tickColor else nameColor,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(13.dp)
                         )
                     }
                 }
