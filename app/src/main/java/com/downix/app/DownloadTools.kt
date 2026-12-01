@@ -386,7 +386,7 @@ internal fun DetailsDialog(
         Spacer(Modifier.height(10.dp))
         SettingDivider()
 
-        // The popup keeps one fixed size: the tabs and the buttons stay in place, only the middle part scrolls.
+        // The middle part fits its content (no empty gap above the buttons); only when it is taller than the limit it scrolls.
         val files by produceState<List<TorrentFileInfo>?>(null, item.id, item.state, item.seeding != null) {
             value = if (item.isTorrent) loadFiles() else null
         }
@@ -421,7 +421,7 @@ internal fun DetailsDialog(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .height(bodyHeight)
+                    .heightIn(max = bodyHeight)
                     // swipe left / right to go to the next / previous tab
                     .pointerInput(tabs.size, tabIndex) {
                         detectHorizontalDragGestures(
@@ -473,7 +473,7 @@ internal fun DetailsDialog(
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
         // Round icon actions in one row (label under each circle), instead of one full-width button per action.
         val canRecheck = item.isTorrent && (!item.isCompleted || item.seeding != null) && item.state != DownloadState.CANCELED
         val torrentRunning = item.isTorrent && !item.isCompleted && item.state != DownloadState.CANCELED
@@ -641,8 +641,9 @@ private fun DetailLazyList(rows: List<@Composable () -> Unit>) {
     val state = androidx.compose.foundation.lazy.rememberLazyListState()
     androidx.compose.foundation.lazy.LazyColumn(
         state = state,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 24.dp)
+        modifier = Modifier.fillMaxWidth(),
+        // The extra bottom room (for the fade) is only needed when the list really scrolls: no gap when it all fits.
+        contentPadding = PaddingValues(bottom = if (state.canScrollForward || state.canScrollBackward) 24.dp else 0.dp)
     ) {
         itemsIndexed(rows, key = { i, _ -> i }, contentType = { _, _ -> "row" }) { i, row ->
             Column(Modifier.fillMaxWidth().fadeAtListEdges(state, i, reach = 0.5f)) {
@@ -658,7 +659,7 @@ private fun DetailLazyList(rows: List<@Composable () -> Unit>) {
 private fun TorrentFileList(list: List<TorrentFileInfo>) {
     val c = Downix.colors
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxWidth()) {
         Text(
             "Files (${list.count { it.selected }} of ${list.size} selected)",
             color = c.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium,
@@ -666,8 +667,8 @@ private fun TorrentFileList(list: List<TorrentFileInfo>) {
         )
         androidx.compose.foundation.lazy.LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            contentPadding = PaddingValues(bottom = 24.dp)
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = if (listState.canScrollForward || listState.canScrollBackward) 24.dp else 0.dp)
         ) {
             items(list, key = { it.index }, contentType = { "file" }) { file ->
                 Row(
