@@ -537,6 +537,10 @@ private fun MainScreen(
     var removing by remember { mutableStateOf(setOf<Long>()) }
     // Cards already faded out: hidden from the list in one frame, then really deleted in the background.
     var hidden by remember { mutableStateOf(setOf<Long>()) }
+    // The slide-up animation of the cards is switched on only while cards are being deleted. Left on all the time, a
+    // list change in the middle of a running slide (a new download, a card changing place) could freeze a card half way
+    // with an empty gap above it.
+    var slideOn by remember { mutableStateOf(false) }
     val bulkScope = rememberCoroutineScope()
     val selecting = selected.isNotEmpty()
     LaunchedEffect(filter, query) { selected = emptySet() }
@@ -758,7 +762,7 @@ private fun MainScreen(
                                 val leaving = item.id in removing
                                 DownloadCard(
                                     modifier = Modifier
-                                        .animateItemPlacement(tween(260, easing = FastOutSlowInEasing))
+                                        .then(if (slideOn) Modifier.animateItemPlacement(tween(260, easing = FastOutSlowInEasing)) else Modifier)
                                         .fadeAtListEdges(listState, item.id),
                                     item = item,
                                     cardHeight = cardHeight,
@@ -1026,11 +1030,14 @@ private fun MainScreen(
                     removing = removing + ids
                     selected = emptySet()
                     confirmBulk = false
+                    slideOn = true
                     bulkScope.launch {
                         delay(200) // cards finish fading in place, then all rows leave the list together
                         hidden = hidden + ids
                         removing = removing - ids.toSet()
                         vm.removeMany(ids)
+                        delay(500) // the slide-up is over
+                        slideOn = false
                     }
                 },
                 onDeleteFiles = {
@@ -1039,6 +1046,7 @@ private fun MainScreen(
                     removing = removing + ids
                     selected = emptySet()
                     confirmBulk = false
+                    slideOn = true
                     bulkScope.launch {
                         delay(200)
                         hidden = hidden + ids
@@ -1047,6 +1055,8 @@ private fun MainScreen(
                             hidden = hidden - ids.toSet() // a card whose file could not be deleted stays visible
                             if (it != "${ids.size} deleted") showToast(it)
                         }
+                        delay(700) // the slide-up is over
+                        slideOn = false
                     }
                 }
             )
