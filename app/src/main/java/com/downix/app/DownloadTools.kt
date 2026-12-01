@@ -440,9 +440,6 @@ internal fun DetailsDialog(
                     "Info" -> DetailLazyList(torrentInfoRows(item, trackers))
                     else -> DetailLazyList(
                         buildList<@Composable () -> Unit> {
-                            if (!item.isTorrent || !item.url.startsWith(TorrentEngine.FILE_PREFIX)) {
-                                add { DetailRow("Link", item.url, maxLines = 4) }
-                            }
                             add { DetailRow("Size", detailSize(item)) }
                             add { DetailRow("Added", dateText(item.createdAt)) }
                             add {
@@ -477,43 +474,44 @@ internal fun DetailsDialog(
         }
 
         Spacer(Modifier.height(14.dp))
-        if (item.seeding != null) {
-            PillButton("Stop seeding", onClick = onStopSeeding, modifier = Modifier.fillMaxWidth(), primary = false)
-            Spacer(Modifier.height(10.dp))
-        }
-        // Force recheck: running, paused or seeding torrents (a finished torrent that is not shared has nothing to check)
-        if (item.isTorrent && (!item.isCompleted || item.seeding != null) && item.state != DownloadState.CANCELED) {
-            PillButton("Recheck files", onClick = onRecheck, modifier = Modifier.fillMaxWidth(), primary = false)
-            Spacer(Modifier.height(10.dp))
-        }
-        // Sequential download: only while the torrent is still downloading
-        if (item.isTorrent && !item.isCompleted && item.state != DownloadState.CANCELED) {
-            var seqOn by remember(item.id) { mutableStateOf(sequential) }
-            PillButton(
-                if (seqOn) "Sequential download: On" else "Sequential download: Off",
-                onClick = {
-                    seqOn = !seqOn
-                    onSequentialChange(seqOn)
-                },
-                modifier = Modifier.fillMaxWidth(), primary = seqOn
-            )
-            Spacer(Modifier.height(10.dp))
-        }
-        // Per-torrent options (speed limit, connection limit, custom trackers): while it is not finished
-        if (item.isTorrent && !item.isCompleted && item.state != DownloadState.CANCELED) {
-            PillButton("Torrent options", onClick = onTorrentOptions, modifier = Modifier.fillMaxWidth(), primary = false)
-            Spacer(Modifier.height(10.dp))
-        }
-        if (item.isFolderTorrent) {
-            PillButton("Open folder", onClick = onOpenFolder, modifier = Modifier.fillMaxWidth(), primary = false)
-            Spacer(Modifier.height(10.dp))
-        }
-        // A link that expired (or was blocked) can get a new address and continue the same half file.
-        if (!item.isTorrent && (item.state == DownloadState.PAUSED || item.state == DownloadState.FAILED)) {
-            PillButton("Change link", onClick = onChangeLink, modifier = Modifier.fillMaxWidth(), primary = false)
-            Spacer(Modifier.height(10.dp))
+        // Round icon actions in one row (label under each circle), instead of one full-width button per action.
+        val canRecheck = item.isTorrent && (!item.isCompleted || item.seeding != null) && item.state != DownloadState.CANCELED
+        val torrentRunning = item.isTorrent && !item.isCompleted && item.state != DownloadState.CANCELED
+        val canChangeLink = !item.isTorrent && (item.state == DownloadState.PAUSED || item.state == DownloadState.FAILED)
+        var seqOn by remember(item.id) { mutableStateOf(sequential) }
+        if (item.seeding != null || canRecheck || torrentRunning) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.Top) {
+                if (item.seeding != null) {
+                    DetailActionButton(DownixIcons.Square, "Stop seeding", onStopSeeding)
+                }
+                // Force recheck: running, paused or seeding torrents (a finished torrent that is not shared has nothing to check)
+                if (canRecheck) {
+                    DetailActionButton(DownixIcons.Retry, "Recheck files", onRecheck)
+                }
+                // Sequential download: only while the torrent is still downloading
+                if (torrentRunning) {
+                    DetailActionButton(
+                        DownixIcons.ClearAll,
+                        if (seqOn) "Sequential: On" else "Sequential: Off",
+                        onClick = {
+                            seqOn = !seqOn
+                            onSequentialChange(seqOn)
+                        },
+                        green = seqOn
+                    )
+                }
+                // Per-torrent options (speed limit, connection limit, custom trackers): while it is not finished
+                if (torrentRunning) {
+                    DetailActionButton(DownixIcons.Settings, "Torrent options", onTorrentOptions)
+                }
+            }
+            Spacer(Modifier.height(14.dp))
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            // A link that expired (or was blocked) can get a new address and continue the same half file.
+            if (canChangeLink) {
+                PillButton("Change link", onClick = onChangeLink, modifier = Modifier.weight(1f), primary = false)
+            }
             PillButton("Copy link", onClick = onCopyLink, modifier = Modifier.weight(1f), primary = false)
             if (item.isCompleted) {
                 PillButton(
@@ -522,6 +520,43 @@ internal fun DetailsDialog(
                 )
             }
         }
+    }
+}
+
+/** One round icon action of the Details popup with its label under it. [green] marks an option that is switched on. */
+@Composable
+private fun DetailActionButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    green: Boolean = false
+) {
+    val c = Downix.colors
+    Column(Modifier.width(76.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        val look = if (green) {
+            Modifier.clip(CircleShape).background(c.green, CircleShape).border(1.dp, c.green, CircleShape)
+        } else {
+            Modifier.whiteButton(CircleShape)
+        }
+        Box(
+            Modifier
+                .size(48.dp)
+                .pressable(onClick = onClick)
+                .then(look),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = label, tint = if (green) c.onGreen else Color.Black, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            label,
+            color = c.textSecondary,
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+            maxLines = 2
+        )
     }
 }
 
