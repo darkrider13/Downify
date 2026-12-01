@@ -51,7 +51,8 @@ data class DownloadEntity(
     val kind: String = DownloadKind.HTTP.name,
     val infoHash: String? = null, // torrents only: lets us spot the same torrent added twice
     val folderRef: String? = null, // multi-file torrents: where their own folder is (see TorrentEngine.FOLDER_*)
-    val resumable: Boolean? = null // links: can the server continue a half file? null = not known yet
+    val resumable: Boolean? = null, // links: can the server continue a half file? null = not known yet
+    val activeMs: Long = 0L // time the download really ran (paused / waiting time is not counted)
 )
 
 @Dao
@@ -95,6 +96,10 @@ interface DownloadDao {
 
     @Query("UPDATE downloads SET resumable = :resumable WHERE id = :id")
     suspend fun setResumable(id: Long, resumable: Boolean)
+
+    /** Total running time so far: the card timer, and (when finished) the average speed and "Time taken". */
+    @Query("UPDATE downloads SET activeMs = :ms WHERE id = :id")
+    suspend fun setActiveMs(id: Long, ms: Long)
 
     @Query("DELETE FROM downloads WHERE id = :id")
     suspend fun deleteById(id: Long)
@@ -154,7 +159,14 @@ private val MIGRATION_3_4 = object : Migration(3, 4) {
     }
 }
 
-@Database(entities = [DownloadEntity::class], version = 4, exportSchema = false)
+/** Version 5: remember how long a download really ran (timer on the card, average speed when finished). */
+private val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE downloads ADD COLUMN activeMs INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+@Database(entities = [DownloadEntity::class], version = 5, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun downloadDao(): DownloadDao
 
@@ -167,7 +179,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "downix.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().also { instance = it }
             }
     }
 }
@@ -196,8 +208,19 @@ data class DownloadItem(
     val infoHash: String? = null,   // torrents: the hash that identifies the torrent
     val folderRef: String? = null,  // multi-file torrents: their folder
     val seeding: SeedStats? = null, // finished torrent that is still being shared (live only)
-    val resumable: Boolean? = null  // links: false = the server can not resume, pause loses progress; null = unknown
+    val resumable: Boolean? = null,  // links: false = the server can not resume, pause loses progress; null = unknown
+    val activeMs: Long = 0L,         // saved running time (pauses not counted)
+    val clockOrigin: Long = -1L      // while running: SystemClock.elapsedRealtime() minus the running time; -1 = not running
 ) {
+    /** A finished download that has a recorded running time (older downloads have none, so they show no stats). */
+    val hasRunStats: Boolean get() = isCompleted && activeMs > 0L
+    /** Average speed over the time the download really ran. */
+    val avgSpeedBytesPerSec: Long
+        get() {
+            val bytes = maxOf(totalBytes, downloadedBytes)
+            return if (activeMs > 0L && bytes > 0L) bytes * 1000L / maxOf(activeMs, 1000L) else 0L
+        }
+
     val isTorrent: Boolean get() = kind == DownloadKind.TORRENT
     /** A finished torrent with several files: Open shows its folder, Delete removes the whole folder. */
     val isFolderTorrent: Boolean get() = isTorrent && !folderRef.isNullOrBlank()
@@ -219,7 +242,7 @@ data class DownloadItem(
         get() = state == DownloadState.COMPLETED || state == DownloadState.FAILED || state == DownloadState.CANCELED
 }
 
-private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null): DownloadItem {
+private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null, clockOrigin: Long? = null): DownloadItem {
     val parsed = runCatching { DownloadState.valueOf(state) }.getOrDefault(DownloadState.PAUSED)
     val itemKind = runCatching { DownloadKind.valueOf(kind) }.getOrDefault(DownloadKind.HTTP)
     return if (live != null && live.state == DownloadState.DOWNLOADING) {
@@ -242,7 +265,9 @@ private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null
             infoHash = infoHash,
             folderRef = folderRef,
             seeding = seed,
-            resumable = live.resumable ?: resumable
+            resumable = live.resumable ?: resumable,
+            activeMs = activeMs,
+            clockOrigin = clockOrigin ?: -1L
         )
     } else {
         DownloadItem(
@@ -260,7 +285,8 @@ private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null
             infoHash = infoHash,
             folderRef = folderRef,
             seeding = seed,
-            resumable = resumable
+            resumable = resumable,
+            activeMs = activeMs
         )
     }
 }
@@ -305,11 +331,16 @@ class DownloadRepository private constructor(context: Context) {
     // (e.g. 0) must never make the list show 0%: it keeps the progress that was really reached.
     private val bestBytes = HashMap<Long, Long>() // touched only by the collector coroutine
     private val lastSavedAt = HashMap<Long, Long>() // touched only by the collector coroutine
+    // Running time per download. A "run" is one stretch in the DOWNLOADING state; paused / waiting time is never counted.
+    private val runStart = HashMap<Long, Long>() // elapsedRealtime when the current run began (collector coroutine only)
+    private val runBase = HashMap<Long, Long>()  // running time already saved when the current run began
+    // id -> elapsedRealtime minus the running time: the card timer is simply (now - this), no per-tick database work
+    private val runClock = MutableStateFlow<Map<Long, Long>>(emptyMap())
 
     /** Full list for the UI, newest first, with live progress. */
     val downloads: Flow<List<DownloadItem>> =
-        combine(dao.observeAll(), live, torrents.seeding) { rows, liveMap, seedMap ->
-            rows.map { it.toItem(liveMap[it.id], seedMap[it.id]) }
+        combine(dao.observeAll(), live, torrents.seeding, runClock) { rows, liveMap, seedMap, clocks ->
+            rows.map { it.toItem(liveMap[it.id], seedMap[it.id], clocks[it.id]) }
         }
 
     /** Current network (none / Wi-Fi / mobile data). */
@@ -657,10 +688,17 @@ class DownloadRepository private constructor(context: Context) {
                 val now = android.os.SystemClock.elapsedRealtime()
                 // also save the progress every 2 s, so a pause, crash or app restart still shows the real percent
                 val periodic = now - (lastSavedAt[u.id] ?: 0L) >= 2000L && u.savingPercent < 0
+                if (runStart[u.id] == null) {
+                    val base = dao.getById(u.id)?.activeMs ?: 0L
+                    runStart[u.id] = now
+                    runBase[u.id] = base
+                    runClock.update { it + (u.id to now - base) }
+                }
                 if (lastState[u.id] != DownloadState.DOWNLOADING || u.savingPercent == 0 || periodic) {
                     lastState[u.id] = DownloadState.DOWNLOADING
                     lastSavedAt[u.id] = now
                     write(u)
+                    runDuration(u.id)?.let { dao.setActiveMs(u.id, it) } // so a crash or app kill keeps the time too
                 }
                 live.update { it + (u.id to u) }
             }
@@ -670,6 +708,7 @@ class DownloadRepository private constructor(context: Context) {
                 savedResumable.remove(u.id)
                 bestBytes.remove(u.id)
                 lastSavedAt.remove(u.id)
+                endRun(u.id)
                 dao.deleteById(u.id)
                 live.update { it - u.id }
             }
@@ -692,7 +731,9 @@ class DownloadRepository private constructor(context: Context) {
                     }
                 }
                 lastSavedAt.remove(u.id)
+                runDuration(u.id)?.let { dao.setActiveMs(u.id, it) } // time first: a finished card needs it at once
                 write(keep) // write first, then drop live data, so the UI never flashes an old state
+                endRun(u.id)
                 live.update { it - u.id }
                 when (u.state) {
                     DownloadState.COMPLETED ->
@@ -703,6 +744,18 @@ class DownloadRepository private constructor(context: Context) {
                 }
             }
         }
+    }
+
+    /** Running time of the current run (saved time + time since it began), or null when nothing is running. */
+    private fun runDuration(id: Long): Long? {
+        val start = runStart[id] ?: return null
+        return (runBase[id] ?: 0L) + (android.os.SystemClock.elapsedRealtime() - start)
+    }
+
+    private fun endRun(id: Long) {
+        if (runStart.remove(id) == null) return
+        runBase.remove(id)
+        runClock.update { it - id }
     }
 
     private suspend fun write(u: DownloadUpdate) {

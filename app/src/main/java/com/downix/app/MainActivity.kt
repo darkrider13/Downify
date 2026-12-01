@@ -1407,6 +1407,9 @@ private fun DownloadCard(
 ) {
     val c = Downix.colors
     val cardShape = RoundedCornerShape(16.dp)
+    // A finished card with its two stat tiles (Avg speed / Time taken) needs a little more room than the other cards
+    val showStats = item.hasRunStats
+    val heightNow = if (showStats) maxOf(cardHeight, 160.dp) else cardHeight
     // 0 -> 1 while selection mode turns on: the checkbox slot grows, the box fades and scales in, all together
     val sel by animateFloatAsState(if (selectionMode) 1f else 0f, tween(240, easing = FastOutSlowInEasing), label = "selectMode")
     val borderAlpha by animateFloatAsState(if (selected) 0.9f else 0f, tween(200, easing = FastOutSlowInEasing), label = "selectBorder")
@@ -1421,7 +1424,7 @@ private fun DownloadCard(
     Column(
         modifier
             .fillMaxWidth()
-            .height(cardHeight)
+            .height(heightNow)
             .graphicsLayer {
                 val k = selScale * (1f - 0.08f * gone)
                 scaleX = k
@@ -1471,7 +1474,14 @@ private fun DownloadCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                StatusLine(item)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { StatusLine(item, compact = true) }
+                    if (!item.isCompleted) RunTimer(item)
+                }
+            }
+            if (item.isCompleted) {
+                Spacer(Modifier.width(8.dp))
+                Icon(DownixIcons.CheckCircle, null, tint = c.green, modifier = Modifier.size(24.dp))
             }
         }
 
@@ -1488,6 +1498,11 @@ private fun DownloadCard(
                     color = barColor,
                     active = item.state == DownloadState.DOWNLOADING
                 )
+            }
+        } else if (showStats) {
+            Row(Modifier.fillMaxWidth().padding(end = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatTile(DownixIcons.Gauge, "Avg speed", formatSpeed(item.avgSpeedBytesPerSec), Modifier.weight(1f))
+                StatTile(DownixIcons.Clock, "Time taken", formatTaken(item.activeMs), Modifier.weight(1f))
             }
         } else {
             Spacer(Modifier.height(0.dp)) // keeps the same gap the design has on finished cards
@@ -1560,11 +1575,16 @@ internal fun sizeLabel(item: DownloadItem): String = when {
         val head = if (unit.isNotEmpty() && done.endsWith(" $unit")) done.removeSuffix(" $unit") else done
         buildString {
             append("$head / $total")
+            if (item.state == DownloadState.DOWNLOADING && item.speedBytesPerSec > 0 && item.savingPercent < 0) {
+                append(" · ${formatSpeed(item.speedBytesPerSec)}")
+            }
             if (item.state == DownloadState.DOWNLOADING && item.etaSeconds >= 0) {
                 append(" · ${formatEta(item.etaSeconds)} left")
             }
         }
     }
+    item.state == DownloadState.DOWNLOADING && item.speedBytesPerSec > 0 && item.savingPercent < 0 ->
+        "${formatBytes(item.downloadedBytes)} · ${formatSpeed(item.speedBytesPerSec)}"
     else -> formatBytes(item.downloadedBytes)
 }
 
@@ -1578,14 +1598,15 @@ private fun torrentPeers(item: DownloadItem): String = when {
 /** Which line the status text shows. Only a change of kind is animated, never the live numbers inside a kind. */
 private enum class StatusKind { CONNECTING, RUNNING, SAVING, QUEUED, WAITING, PAUSED, FAILED, COMPLETED, SEEDING, CANCELED }
 
-private fun statusText(kind: StatusKind, item: DownloadItem): String = when (kind) {
+private fun statusText(kind: StatusKind, item: DownloadItem, compact: Boolean = false): String = when (kind) {
     StatusKind.CONNECTING ->
         if (!item.isTorrent) item.error?.takeIf { it.isNotBlank() } ?: "Connecting"
         else if (item.error == TorrentEngine.NO_PEERS) "No peers yet · still searching"
         else "Finding peers"
     StatusKind.SAVING -> "Saving file · ${maxOf(item.savingPercent, 0)}%"
     StatusKind.RUNNING ->
-        if (item.hasKnownSize) "${item.percent}% · ${formatSpeed(item.speedBytesPerSec)}" + torrentPeers(item)
+        if (compact) (if (item.hasKnownSize) "Downloading · ${item.percent}%" else "Downloading") + torrentPeers(item)
+        else if (item.hasKnownSize) "${item.percent}% · ${formatSpeed(item.speedBytesPerSec)}" + torrentPeers(item)
         else formatSpeed(item.speedBytesPerSec) + torrentPeers(item)
     StatusKind.QUEUED -> "Waiting in queue"
     StatusKind.WAITING -> item.error?.takeIf { it.isNotBlank() } ?: "Waiting for network"
@@ -1608,7 +1629,7 @@ private fun statusText(kind: StatusKind, item: DownloadItem): String = when (kin
  * every kind has its own colour, and one font weight is used everywhere so the text never jumps in width.
  */
 @Composable
-internal fun StatusLine(item: DownloadItem) {
+internal fun StatusLine(item: DownloadItem, compact: Boolean = false) {
     val c = Downix.colors
     val kind = when (item.state) {
         DownloadState.DOWNLOADING -> when {
@@ -1630,7 +1651,7 @@ internal fun StatusLine(item: DownloadItem) {
         else -> c.textSecondary
     }
     Text(
-        statusText(kind, item),
+        statusText(kind, item, compact),
         color = color,
         fontSize = 12.sp,
         lineHeight = 17.sp,
@@ -1638,6 +1659,96 @@ internal fun StatusLine(item: DownloadItem) {
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
     )
+}
+
+/** 3725 -> "01:02:05", 155 -> "02:35". */
+private fun formatClock(ms: Long): String {
+    val total = (ms / 1000L).coerceAtLeast(0L)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+    else String.format(java.util.Locale.US, "%02d:%02d", m, s)
+}
+
+/** "5m 12s" / "1h 05m" / "42s": how long a finished download really ran. */
+internal fun formatTaken(ms: Long): String {
+    val total = maxOf(1L, (ms + 500L) / 1000L)
+    return when {
+        total < 60 -> "${total}s"
+        total < 3600 -> "${total / 60}m ${total % 60}s"
+        else -> "${total / 3600}h ${String.format(java.util.Locale.US, "%02d", (total % 3600) / 60)}m"
+    }
+}
+
+/** Clock + running time on the right of the status line: green and counting while it downloads, gray and still when paused. */
+@Composable
+private fun RunTimer(item: DownloadItem) {
+    val c = Downix.colors
+    val running = item.state == DownloadState.DOWNLOADING && item.clockOrigin >= 0L
+    if (!running && item.activeMs <= 0L) return
+    val color = if (running) c.green else c.textSecondary
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(if (running) DownixIcons.Clock else DownixIcons.ClockPause, null, tint = color, modifier = Modifier.size(14.dp))
+        Spacer(Modifier.width(4.dp))
+        if (running) RunningClockText(item.clockOrigin, color) else ClockText(item.activeMs, color)
+    }
+}
+
+/**
+ * The only thing that changes every second. It owns its own state, so only this small text is redrawn each
+ * tick: the card, the list and the download itself are not touched.
+ */
+@Composable
+private fun RunningClockText(origin: Long, color: Color) {
+    var ms by remember(origin) { mutableStateOf(SystemClock.elapsedRealtime() - origin) }
+    LaunchedEffect(origin) {
+        while (true) {
+            val now = SystemClock.elapsedRealtime() - origin
+            ms = now
+            delay(1000L - (now % 1000L)) // tick on the second, so the clock never drifts
+        }
+    }
+    ClockText(ms, color)
+}
+
+@Composable
+private fun ClockText(ms: Long, color: Color) {
+    Text(
+        formatClock(ms),
+        color = color,
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1
+    )
+}
+
+/** Small rounded tile on a finished card: icon + label above, value below ("Avg speed" / "Time taken"). */
+@Composable
+private fun StatTile(icon: ImageVector, label: String, value: String, modifier: Modifier = Modifier) {
+    val c = Downix.colors
+    Column(
+        modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(c.text.copy(alpha = 0.06f))
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, null, tint = c.textSecondary, modifier = Modifier.size(13.dp))
+            Spacer(Modifier.width(5.dp))
+            Text(label, color = c.textSecondary, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1)
+        }
+        Text(
+            value,
+            color = c.text,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }
 
 /** 34 dp glass tile with a thin file-type icon. */

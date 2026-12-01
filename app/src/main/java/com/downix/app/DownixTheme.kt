@@ -1280,6 +1280,11 @@ internal object DownixIcons {
     // U-shaped magnet with two pole bands: the torrent button in the + menu
     val Magnet by lazy { icon("Magnet", "M6 3h4v8a2 2 0 0 0 4 0V3h4v8a6 6 0 0 1-12 0zM6 8h4M14 8h4") }
     val Retry by lazy { icon("Retry", "M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5") }
+    val Clock by lazy { icon("Clock", "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0", "M12 7v5l3 2") }
+    /** Clock with two small pause bars: the timer of a paused download. */
+    val ClockPause by lazy { icon("ClockPause", "M20.9 13A9 9 0 1 1 11 3.1", "M12 7v5l3 2", "M18 16v4M21 16v4") }
+    val Gauge by lazy { icon("Gauge", "M4.9 18a9 9 0 1 1 14.2 0", "M12 14l3.6-5", "M12 14h.01") }
+    val CheckCircle by lazy { icon("CheckCircle", "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0", "M8 12.5l3 3 5-6") }
 
     // File type tiles (video / zip / document come from the design, the rest follow the same style)
     val FileVideo by lazy { icon("FileVideo", "M4 5h16v14H4zM8 5v14M16 5v14M4 12h16") }
