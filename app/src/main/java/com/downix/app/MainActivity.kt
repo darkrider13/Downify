@@ -1407,9 +1407,8 @@ private fun DownloadCard(
 ) {
     val c = Downix.colors
     val cardShape = RoundedCornerShape(16.dp)
-    // A finished card with its two stat tiles (Avg speed / Time taken) needs a little more room than the other cards
-    val showStats = item.hasRunStats
-    val heightNow = if (showStats) maxOf(cardHeight, 160.dp) else cardHeight
+    // Avg speed / Time taken are no longer on the card: they live in the Details popup, so every card has the same height
+    val heightNow = cardHeight
     // 0 -> 1 while selection mode turns on: the checkbox slot grows, the box fades and scales in, all together
     val sel by animateFloatAsState(if (selectionMode) 1f else 0f, tween(240, easing = FastOutSlowInEasing), label = "selectMode")
     val borderAlpha by animateFloatAsState(if (selected) 0.9f else 0f, tween(200, easing = FastOutSlowInEasing), label = "selectBorder")
@@ -1497,11 +1496,6 @@ private fun DownloadCard(
                     color = barColor,
                     active = item.state == DownloadState.DOWNLOADING
                 )
-            }
-        } else if (showStats) {
-            Row(Modifier.fillMaxWidth().padding(end = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StatTile(DownixIcons.Gauge, "Avg speed", formatSpeed(item.avgSpeedBytesPerSec), Modifier.weight(1f))
-                StatTile(DownixIcons.Clock, "Time taken", formatTaken(item.activeMs), Modifier.weight(1f))
             }
         } else {
             Spacer(Modifier.height(0.dp)) // keeps the same gap the design has on finished cards
@@ -1721,7 +1715,7 @@ private fun ClockText(ms: Long, color: Color) {
 
 /** Small rounded tile on a finished card: icon + label above, value below ("Avg speed" / "Time taken"). */
 @Composable
-private fun StatTile(icon: ImageVector, label: String, value: String, modifier: Modifier = Modifier) {
+internal fun StatTile(icon: ImageVector, label: String, value: String, modifier: Modifier = Modifier) {
     val c = Downix.colors
     Column(
         modifier
@@ -1737,8 +1731,8 @@ private fun StatTile(icon: ImageVector, label: String, value: String, modifier: 
         Text(
             value,
             color = c.text,
-            fontSize = 13.sp,
-            lineHeight = 18.sp,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis

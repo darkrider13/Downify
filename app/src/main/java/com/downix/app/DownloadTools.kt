@@ -438,6 +438,14 @@ internal fun DetailsDialog(
                                     StatusLine(item)
                                 }
                             }
+                            if (item.hasRunStats) {
+                                add {
+                                    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        StatTile(DownixIcons.Gauge, "Avg speed", formatSpeed(item.avgSpeedBytesPerSec), Modifier.weight(1f))
+                                        StatTile(DownixIcons.Clock, "Time taken", formatTaken(item.activeMs), Modifier.weight(1f))
+                                    }
+                                }
+                            }
                             add {
                                 DetailRow(
                                     "Saved to",
