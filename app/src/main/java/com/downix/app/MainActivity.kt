@@ -1475,8 +1475,7 @@ private fun DownloadCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) { StatusLine(item, compact = true) }
-                    if (!item.isCompleted) RunTimer(item)
+                    Box(Modifier.weight(1f)) { StatusLine(item) }
                 }
             }
             if (item.isCompleted) {
@@ -1513,18 +1512,22 @@ private fun DownloadCard(
             // Cards have a fixed height now, so a failure reason replaces the size text (one line) instead
             // of adding an extra row that would not fit.
             val failedReason = if (item.state == DownloadState.FAILED) item.error?.takeIf { it.isNotBlank() } else null
-            Text(
-                failedReason ?: sizeLabel(item),
-                color = if (failedReason != null) c.red else c.textSecondary,
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    failedReason ?: sizeLabel(item),
+                    color = if (failedReason != null) c.red else c.textSecondary,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                // how long it has been running: right next to "left", same size, separated by a dot
+                if (failedReason == null && !item.isCompleted) RunTimer(item)
+            }
             when {
                 item.isCompleted -> {
-                    AnimatedIconButton(DownixIcons.Retry, "Download again", c.text, { onRetry(item) }, enabled = !selectionMode, animateSwap = false)
+                    AnimatedIconButton(DownixIcons.Restart, "Download again", c.text, { onRetry(item) }, enabled = !selectionMode, animateSwap = false)
                     AnimatedIconButton(DownixIcons.OpenFile, "Open file", c.text, { onOpen(openTarget(item)) }, enabled = !selectionMode, animateSwap = false)
                 }
                 item.canPause -> {
@@ -1540,7 +1543,7 @@ private fun DownloadCard(
                     // paused / canceled: a second button downloads the link again from the start
                     // (a failed card already has its own Retry below, which continues the download)
                     if (item.state != DownloadState.FAILED) {
-                        AnimatedIconButton(DownixIcons.Retry, "Download again", c.text, { onRetry(item) }, enabled = !selectionMode, animateSwap = false)
+                        AnimatedIconButton(DownixIcons.Restart, "Download again", c.text, { onRetry(item) }, enabled = !selectionMode, animateSwap = false)
                     }
                     AnimatedIconButton(
                         icon = if (item.state == DownloadState.FAILED) DownixIcons.Retry else DownixIcons.Play,
@@ -1575,9 +1578,6 @@ internal fun sizeLabel(item: DownloadItem): String = when {
         val head = if (unit.isNotEmpty() && done.endsWith(" $unit")) done.removeSuffix(" $unit") else done
         buildString {
             append("$head / $total")
-            if (item.state == DownloadState.DOWNLOADING && item.speedBytesPerSec > 0 && item.savingPercent < 0) {
-                append(" · ${formatSpeed(item.speedBytesPerSec)}")
-            }
             if (item.state == DownloadState.DOWNLOADING && item.etaSeconds >= 0) {
                 append(" · ${formatEta(item.etaSeconds)} left")
             }
@@ -1681,18 +1681,14 @@ internal fun formatTaken(ms: Long): String {
     }
 }
 
-/** Clock + running time on the right of the status line: green and counting while it downloads, gray and still when paused. */
+/** " · 02:35" right after the size / "left" text: same 11 sp gray, counting while it downloads, still when paused. */
 @Composable
 private fun RunTimer(item: DownloadItem) {
     val c = Downix.colors
     val running = item.state == DownloadState.DOWNLOADING && item.clockOrigin >= 0L
     if (!running && item.activeMs <= 0L) return
-    val color = if (running) c.green else c.textSecondary
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(if (running) DownixIcons.Clock else DownixIcons.ClockPause, null, tint = color, modifier = Modifier.size(14.dp))
-        Spacer(Modifier.width(4.dp))
-        if (running) RunningClockText(item.clockOrigin, color) else ClockText(item.activeMs, color)
-    }
+    Text(" · ", color = c.textSecondary, fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1)
+    if (running) RunningClockText(item.clockOrigin, c.textSecondary) else ClockText(item.activeMs, c.textSecondary)
 }
 
 /**
@@ -1717,9 +1713,8 @@ private fun ClockText(ms: Long, color: Color) {
     Text(
         formatClock(ms),
         color = color,
-        fontSize = 12.sp,
-        lineHeight = 17.sp,
-        fontWeight = FontWeight.SemiBold,
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
         maxLines = 1
     )
 }
