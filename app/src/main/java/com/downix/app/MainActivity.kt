@@ -1733,11 +1733,13 @@ internal fun StatTile(icon: ImageVector, label: String, value: String, modifier:
         Text(
             value,
             color = c.text,
-            fontSize = 11.sp,
-            lineHeight = 15.sp,
+            fontSize = 9.5.sp,
+            lineHeight = 13.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            // 13 dp icon + 5 dp gap = 18 dp, so the value lines up with the label text, not the icon
+            modifier = Modifier.padding(start = 18.dp)
         )
     }
 }
