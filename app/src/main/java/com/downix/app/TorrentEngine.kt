@@ -231,11 +231,11 @@ class TorrentEngine(
                 sequentialFile(id).delete()
             }
         }
-        val hash = entries[id]?.hash ?: return
-        scope.launch { runCatching { applySequential(sessionRef?.find(hash), on) } }
+        val e = entries[id] ?: return
+        scope.launch { runCatching { applySequential(sessionRef?.find(e.hash), on, e.skipped) } }
     }
 
-    private fun applySequential(handle: TorrentHandle?, on: Boolean) {
+    private fun applySequential(handle: TorrentHandle?, on: Boolean, skipped: Set<Int> = emptySet()) {
         if (handle == null || !handle.isValid()) return
         val flag = TorrentFlags::class.java.getField("SEQUENTIAL_DOWNLOAD").get(null)
         val method = handle.javaClass.methods.firstOrNull {
@@ -243,6 +243,49 @@ class TorrentEngine(
                 it.parameterTypes[0].isInstance(flag)
         } ?: return
         method.invoke(handle, flag)
+        // Step 7: an MP4 keeps its index at the END of the file, so a half-downloaded MP4 does not play.
+        // With sequential on, the first and last part of the main video file are fetched first (best effort).
+        runCatching {
+            if (on) {
+                prioritizeVideoEdges(handle, skipped)
+            } else {
+                val files = handle.torrentFile()?.numFiles() ?: 0
+                if (files > 0) applyPriorities(handle, files, skipped) // back to the normal piece priorities
+            }
+        }
+    }
+
+    /** Number as Long from a no-name-clash method of a libtorrent4j object (reflection: a wrong name only skips the feature). */
+    private fun numCall(target: Any, name: String, vararg args: Int): Long? = runCatching {
+        val m = target.javaClass.methods.first { it.name == name && it.parameterTypes.size == args.size }
+        (m.invoke(target, *args.toTypedArray()) as Number).toLong()
+    }.getOrNull()
+
+    /** Gives the first and last ~4 MB of the biggest selected file the top piece priority. */
+    private fun prioritizeVideoEdges(handle: TorrentHandle, skipped: Set<Int>) {
+        val info = handle.torrentFile() ?: return
+        val fs = info.files()
+        val count = info.numFiles()
+        var best = -1
+        var bestSize = 0L
+        for (i in 0 until count) {
+            if (i in skipped) continue
+            val size = numCall(fs, "fileSize", i) ?: continue
+            if (size > bestSize) { bestSize = size; best = i }
+        }
+        if (best < 0) return
+        val offset = numCall(fs, "fileOffset", best) ?: return
+        val pieceLen = numCall(info, "pieceLength")?.takeIf { it > 0 } ?: return
+        val firstPiece = (offset / pieceLen).toInt()
+        val lastPiece = ((offset + bestSize - 1) / pieceLen).toInt()
+        val edge = ((EDGE_BYTES + pieceLen - 1) / pieceLen).toInt().coerceIn(1, 512)
+        val top = Priority.values().firstOrNull { it.name == "SEVEN" } ?: return
+        val setPiece = handle.javaClass.methods.firstOrNull {
+            it.name == "piecePriority" && it.parameterTypes.size == 2 && it.parameterTypes[1] == Priority::class.java
+        } ?: return
+        val picks = (firstPiece until minOf(firstPiece + edge, lastPiece + 1)) +
+            (maxOf(lastPiece - edge + 1, firstPiece)..lastPiece)
+        for (piece in picks.toSet()) setPiece.invoke(handle, piece, top)
     }
 
     private fun sequentialFile(id: Long) = File(workDir(id), "sequential.flag")
@@ -598,7 +641,7 @@ class TorrentEngine(
                     handle.unsetFlags(TorrentFlags.AUTO_MANAGED)
                     handle.resume()
                     e.configured = true
-                    if (isSequential(e.id)) runCatching { applySequential(handle, true) }
+                    if (isSequential(e.id)) runCatching { applySequential(handle, true, e.skipped) }
                     getOptions(e.id).takeIf { it != TorrentOptions() }?.let { runCatching { applyOptions(handle, it) } }
                 }
                 if (!ok) {
@@ -1248,6 +1291,8 @@ class TorrentEngine(
             "udp://tracker.torrent.eu.org:451/announce",
             "udp://exodus.desync.com:6969/announce"
         )
+
+        private const val EDGE_BYTES = 4L * 1024 * 1024 // Sequential: first / last part of the video that comes first
 
         private val BTIH = Regex("xt=urn:btih:([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
         private val DN = Regex("[?&]dn=([^&]*)", RegexOption.IGNORE_CASE)
