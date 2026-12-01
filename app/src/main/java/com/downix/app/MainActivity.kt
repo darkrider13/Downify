@@ -403,6 +403,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (new.torrentSeeding != old.torrentSeeding) settingsRepo.setTorrentSeeding(new.torrentSeeding)
         if (new.seedRatioX10 != old.seedRatioX10) settingsRepo.setSeedRatioX10(new.seedRatioX10)
         if (new.seedHours != old.seedHours) settingsRepo.setSeedHours(new.seedHours)
+        if (new.seedWifiOnly != old.seedWifiOnly) settingsRepo.setSeedWifiOnly(new.seedWifiOnly)
     }
 
     /** Stops sharing a finished torrent (its saved files stay on the phone). */
@@ -2376,6 +2377,10 @@ private fun SettingsScreen(
                                 GlassSwitch(settings.torrentSeeding) { onApply(settings.copy(torrentSeeding = it)) }
                             }
                             if (settings.torrentSeeding) {
+                                SettingDivider()
+                                SettingRow(title = SettingNames.SEED_WIFI_ONLY, subtitle = "No sharing on mobile data") {
+                                    GlassSwitch(settings.seedWifiOnly) { onApply(settings.copy(seedWifiOnly = it)) }
+                                }
                                 SettingDivider()
                                 SettingRow(title = SettingNames.SEED_RATIO, subtitle = "Uploaded size divided by torrent size") {
                                     Stepper(

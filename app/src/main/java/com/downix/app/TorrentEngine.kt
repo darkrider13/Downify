@@ -72,7 +72,8 @@ data class TorrentSettings(
     val dht: Boolean = true,
     val seeding: Boolean = false,
     val seedRatioX10: Int = 20,
-    val seedHours: Int = 4
+    val seedHours: Int = 4,
+    val seedWifiOnly: Boolean = true
 )
 
 /** Live numbers of a finished torrent that is still being shared. */
@@ -96,7 +97,7 @@ data class TorrentMeta(val hash: String, val name: String)
  */
 class TorrentEngine(
     context: Context,
-    network: StateFlow<NetworkState>
+    private val network: StateFlow<NetworkState>
 ) {
 
     /** One torrent that the engine knows about (running, paused or being saved). */
@@ -732,7 +733,9 @@ class TorrentEngine(
                     endSeeding(s)
                     continue
                 }
-                if (!networkOk) {
+                // "Seed only on Wi-Fi": on mobile data sharing is paused (and continues by itself on Wi-Fi)
+                val seedOk = networkOk && !(c.seedWifiOnly && network.value != NetworkState.UNMETERED)
+                if (!seedOk) {
                     if (!s.netPaused) {
                         handle.pause()
                         s.netPaused = true

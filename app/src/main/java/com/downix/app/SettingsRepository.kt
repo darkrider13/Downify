@@ -19,7 +19,8 @@ data class AppSettings(
     val torrentDht: Boolean = true,               // DHT: finds peers without a tracker
     val torrentSeeding: Boolean = false,          // keep sharing a torrent after it finished
     val seedRatioX10: Int = 20,                   // stop seeding at this share ratio (x10, so 20 = 2.0)
-    val seedHours: Int = 4                        // ... or after this many hours
+    val seedHours: Int = 4,                       // ... or after this many hours
+    val seedWifiOnly: Boolean = true              // share only on Wi-Fi, never on mobile data
 ) {
     companion object {
         const val MIN_PARALLEL = 1
@@ -70,6 +71,7 @@ object SettingNames {
     const val TORRENT_SEEDING = "Seed after download"
     const val SEED_RATIO = "Stop seeding at ratio"
     const val SEED_HOURS = "Stop seeding after"
+    const val SEED_WIFI_ONLY = "Seed only on Wi-Fi"
 }
 
 /**
@@ -151,6 +153,11 @@ class SettingsRepository private constructor(context: Context) {
         _settings.update { it.copy(seedHours = v) }
     }
 
+    fun setSeedWifiOnly(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SEED_WIFI_ONLY, enabled).apply()
+        _settings.update { it.copy(seedWifiOnly = enabled) }
+    }
+
     private fun read() = AppSettings(
         maxParallel = prefs.getInt(KEY_PARALLEL, AppSettings.DEFAULT_PARALLEL)
             .coerceIn(AppSettings.MIN_PARALLEL, AppSettings.MAX_PARALLEL),
@@ -164,7 +171,8 @@ class SettingsRepository private constructor(context: Context) {
         torrentDht = prefs.getBoolean(KEY_TORRENT_DHT, true),
         torrentSeeding = prefs.getBoolean(KEY_TORRENT_SEEDING, false),
         seedRatioX10 = prefs.getInt(KEY_SEED_RATIO, 20).coerceAtLeast(1),
-        seedHours = prefs.getInt(KEY_SEED_HOURS, 4).coerceAtLeast(1)
+        seedHours = prefs.getInt(KEY_SEED_HOURS, 4).coerceAtLeast(1),
+        seedWifiOnly = prefs.getBoolean(KEY_SEED_WIFI_ONLY, true)
     )
 
     companion object {
@@ -180,6 +188,7 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_TORRENT_SEEDING = "torrent_seeding"
         private const val KEY_SEED_RATIO = "seed_ratio_x10"
         private const val KEY_SEED_HOURS = "seed_hours"
+        private const val KEY_SEED_WIFI_ONLY = "seed_wifi_only"
 
         @Volatile private var instance: SettingsRepository? = null
 

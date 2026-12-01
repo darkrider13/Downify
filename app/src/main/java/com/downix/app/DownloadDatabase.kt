@@ -807,5 +807,6 @@ internal fun AppSettings.toTorrentSettings() = TorrentSettings(
     dht = torrentDht,
     seeding = torrentSeeding,
     seedRatioX10 = seedRatioX10,
-    seedHours = seedHours
+    seedHours = seedHours,
+    seedWifiOnly = seedWifiOnly
 )
