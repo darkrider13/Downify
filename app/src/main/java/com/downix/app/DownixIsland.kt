@@ -128,24 +128,24 @@ internal fun DownixIsland(text: String?, topInset: Dp) {
                         scaleY = k
                         transformOrigin = TransformOrigin(0.5f, 0f)
                     }
-                    .widthIn(max = 360.dp)
-                    .clip(RoundedCornerShape(20.dp))
+                    .widthIn(max = 380.dp)
+                    .clip(RoundedCornerShape(26.dp))
                     .background(Color.Black)
-                    .padding(start = 8.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
+                    .padding(start = 12.dp, end = 20.dp, top = 11.dp, bottom = 11.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // thin white ring with a small tick: light, no filled circle
                 Box(
-                    Modifier.size(18.dp).border(1.5.dp, Color.White, CircleShape),
+                    Modifier.size(24.dp).border(1.75.dp, Color.White, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(DownixIcons.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
+                    Icon(DownixIcons.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(11.dp))
                 Text(
                     last,
                     color = Color.White,
-                    fontSize = 12.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
