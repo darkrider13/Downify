@@ -180,14 +180,21 @@ class DownixColors(
 private val White = Color(0xFFFFFFFF)
 private val Black = Color(0xFF000000)
 
+/**
+ * true  = pure black background (no colored glows) and cards made to match it.
+ * false = the old look (soft colored glows, glass cards).
+ * To go back to the old design, change this one word to false.
+ */
+private const val PURE_BLACK = true
+
 val DownixDark = DownixColors(
     isDark = true,
     background = Black,
     text = Color(0xFFF5F5F5),
     textSecondary = Color(0xFFA6A6AA),
-    glassFill = White.copy(alpha = 0.06f),
-    glassBorder = White.copy(alpha = 0.13f),
-    glassHighlight = White.copy(alpha = 0.06f),
+    glassFill = White.copy(alpha = if (PURE_BLACK) 0.075f else 0.06f),
+    glassBorder = White.copy(alpha = if (PURE_BLACK) 0.10f else 0.13f),
+    glassHighlight = White.copy(alpha = if (PURE_BLACK) 0.05f else 0.06f),
     green = Color(0xFF00FF00),
     greenBar = Color(0xFF00FF00),
     onGreen = Black,
@@ -196,7 +203,7 @@ val DownixDark = DownixColors(
     track = White.copy(alpha = 0.14f),
     paused = Color(0xFF7A7A80),
     divider = White.copy(alpha = 0.10f),
-    sheetFill = Color(0xFF1A1A1F), // fully solid: nothing behind a popup / toast shows through
+    sheetFill = if (PURE_BLACK) Color(0xFF141414) else Color(0xFF1A1A1F), // fully solid: nothing behind a popup / toast shows through
     scrim = Black.copy(alpha = 0.70f),
     plusOverlay = Black.copy(alpha = 0.70f),
     whiteBorder = White,
@@ -265,7 +272,7 @@ fun DownixBackground(modifier: Modifier = Modifier, content: @Composable BoxScop
             .fillMaxSize()
             .background(c.background)
             .drawBehind {
-                if (c.isDark) {
+                if (c.isDark && !PURE_BLACK) {
                     glow(Color(0xFF28D2C8).copy(alpha = 0.18f), 0f, 0f, 420f, 340f)
                     glow(Color(0xFF826EFF).copy(alpha = 0.18f), 1f, 0.24f, 400f, 400f)
                     glow(Color(0xFF4682FF).copy(alpha = 0.10f), 0.20f, 0.58f, 360f, 320f)
@@ -295,7 +302,7 @@ fun DownixBackground(modifier: Modifier = Modifier, content: @Composable BoxScop
                         topLeft = Offset(0f, size.height - bottom),
                         size = Size(size.width, bottom)
                     )
-                } else {
+                } else if (!c.isDark) {
                     glow(Color(0xFF9FEDE2), 0.05f, 0f, 430f, 360f)
                     glow(Color(0xFFC8C0F8), 1f, 0.20f, 400f, 430f)
                     glow(Color(0xFFF0C6D3), 0.08f, 1f, 520f, 460f)
