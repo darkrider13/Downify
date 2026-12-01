@@ -56,6 +56,14 @@ data class TorrentFileInfo(val index: Int, val path: String, val size: Long, val
 /** One tracker of a torrent (Details > Info). [status] is "Working", "Updating", "Not working", "Waiting" or "" (unknown). */
 data class TorrentTrackerInfo(val url: String, val status: String)
 
+/** Options of ONE torrent (Details > Torrent options). Limits: 0 = no limit (use the Settings value). [trackers] = extra tracker addresses. */
+data class TorrentOptions(
+    val downKb: Int = 0,
+    val upKb: Int = 0,
+    val maxConnections: Int = 0,
+    val trackers: List<String> = emptyList()
+)
+
 /** Torrent options from Settings (speed limits in KB/s, 0 = no limit). */
 data class TorrentSettings(
     val maxActive: Int = AppSettings.DEFAULT_TORRENTS,
@@ -204,6 +212,105 @@ class TorrentEngine(
                 e?.idleSince = 0L
             }
         }
+    }
+
+    /**
+     * Sequential download: pieces are requested in order (start to end), so a video can be played while it downloads.
+     * Saved as a marker file in the work folder (survives pause and app restart, goes away with the work folder).
+     * The libtorrent flag is set / cleared by reflection; if this libtorrent4j has other names nothing happens (no crash).
+     */
+    fun isSequential(id: Long): Boolean = sequentialFile(id).exists()
+
+    fun setSequential(id: Long, on: Boolean) {
+        runCatching {
+            if (on) {
+                workDir(id).mkdirs()
+                sequentialFile(id).createNewFile()
+            } else {
+                sequentialFile(id).delete()
+            }
+        }
+        val hash = entries[id]?.hash ?: return
+        scope.launch { runCatching { applySequential(sessionRef?.find(hash), on) } }
+    }
+
+    private fun applySequential(handle: TorrentHandle?, on: Boolean) {
+        if (handle == null || !handle.isValid()) return
+        val flag = TorrentFlags::class.java.getField("SEQUENTIAL_DOWNLOAD").get(null)
+        val method = handle.javaClass.methods.firstOrNull {
+            it.name == (if (on) "setFlags" else "unsetFlags") && it.parameterTypes.size == 1 &&
+                it.parameterTypes[0].isInstance(flag)
+        } ?: return
+        method.invoke(handle, flag)
+    }
+
+    private fun sequentialFile(id: Long) = File(workDir(id), "sequential.flag")
+
+    /**
+     * Per-torrent options: speed limits, connection limit, extra trackers. Saved as `torrents/<id>/options.txt`
+     * (lines `down=`, `up=`, `conn=`, `tr=`), so they survive pause and app restart. Applied to the handle by reflection
+     * (best effort: a method name that does not exist in this libtorrent4j is skipped, it can never break a download).
+     */
+    fun getOptions(id: Long): TorrentOptions = runCatching {
+        var down = 0
+        var up = 0
+        var conn = 0
+        val trackers = mutableListOf<String>()
+        optionsFile(id).takeIf { it.exists() }?.readLines()?.forEach { line ->
+            val key = line.substringBefore('=').trim()
+            val value = line.substringAfter('=', "").trim()
+            when (key) {
+                "down" -> down = value.toIntOrNull() ?: 0
+                "up" -> up = value.toIntOrNull() ?: 0
+                "conn" -> conn = value.toIntOrNull() ?: 0
+                "tr" -> if (value.isNotBlank()) trackers += value
+            }
+        }
+        TorrentOptions(down, up, conn, trackers)
+    }.getOrDefault(TorrentOptions())
+
+    fun setOptions(id: Long, options: TorrentOptions) {
+        val clean = options.copy(
+            downKb = options.downKb.coerceAtLeast(0),
+            upKb = options.upKb.coerceAtLeast(0),
+            maxConnections = options.maxConnections.coerceAtLeast(0),
+            trackers = options.trackers.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        )
+        runCatching {
+            workDir(id).mkdirs()
+            val lines = buildList {
+                add("down=${clean.downKb}")
+                add("up=${clean.upKb}")
+                add("conn=${clean.maxConnections}")
+                clean.trackers.forEach { add("tr=$it") }
+            }
+            optionsFile(id).writeText(lines.joinToString("\n"))
+        }
+        val hash = entries[id]?.hash ?: return
+        scope.launch { runCatching { applyOptions(sessionRef?.find(hash), clean) } }
+    }
+
+    private fun optionsFile(id: Long) = File(workDir(id), "options.txt")
+
+    private fun applyOptions(handle: TorrentHandle?, o: TorrentOptions) {
+        if (handle == null || !handle.isValid()) return
+        // libtorrent: -1 = unlimited. Limits are in bytes per second.
+        callInt(handle, "setDownloadLimit", if (o.downKb > 0) o.downKb * 1024 else -1)
+        callInt(handle, "setUploadLimit", if (o.upKb > 0) o.upKb * 1024 else -1)
+        callInt(handle, "setMaxConnections", if (o.maxConnections > 0) o.maxConnections else -1)
+        o.trackers.forEach { url ->
+            runCatching {
+                val entryClass = Class.forName("org.libtorrent4j.AnnounceEntry")
+                val entry = entryClass.getConstructor(String::class.java).newInstance(url)
+                handle.javaClass.methods.first {
+                    it.name == "addTracker" && it.parameterTypes.size == 1 && it.parameterTypes[0].isAssignableFrom(entryClass)
+                }.invoke(handle, entry)
+            }
+        }
+    }
+
+    private fun callInt(target: Any, name: String, value: Int) {
+        runCatching { target.javaClass.getMethod(name, Int::class.javaPrimitiveType).invoke(target, value) }
     }
 
     fun stopAllSeeding() {
@@ -490,6 +597,8 @@ class TorrentEngine(
                     handle.unsetFlags(TorrentFlags.AUTO_MANAGED)
                     handle.resume()
                     e.configured = true
+                    if (isSequential(e.id)) runCatching { applySequential(handle, true) }
+                    getOptions(e.id).takeIf { it != TorrentOptions() }?.let { runCatching { applyOptions(handle, it) } }
                 }
                 if (!ok) {
                     if (!e.netPaused) {

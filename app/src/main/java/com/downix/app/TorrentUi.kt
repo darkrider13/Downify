@@ -367,3 +367,77 @@ internal fun TorrentFilesDialog(
         }
     }
 }
+
+
+/**
+ * Options of one torrent: download / upload speed limit (KB/s), connection limit and extra trackers.
+ * Empty or 0 = no limit (the global limits of Settings > Torrents still apply).
+ */
+@Composable
+internal fun TorrentOptionsDialog(
+    name: String,
+    initial: TorrentOptions,
+    onDismiss: () -> Unit,
+    onSave: (TorrentOptions) -> Unit
+) {
+    var down by remember { mutableStateOf(if (initial.downKb > 0) initial.downKb.toString() else "") }
+    var up by remember { mutableStateOf(if (initial.upKb > 0) initial.upKb.toString() else "") }
+    var conn by remember { mutableStateOf(if (initial.maxConnections > 0) initial.maxConnections.toString() else "") }
+    var trackers by remember { mutableStateOf(initial.trackers.joinToString(" ")) }
+    val numberKeys = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next)
+
+    GlassCenterDialog(onDismiss = onDismiss, title = "Torrent options") {
+        val c = Downix.colors
+        Text(name, color = c.textSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(12.dp))
+
+        Text("Download limit (KB/s)", color = c.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
+        GlassField(value = down, onValueChange = { down = it.filter(Char::isDigit).take(7) }, placeholder = "No limit", keyboardOptions = numberKeys)
+        Spacer(Modifier.height(10.dp))
+
+        Text("Upload limit (KB/s)", color = c.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
+        GlassField(value = up, onValueChange = { up = it.filter(Char::isDigit).take(7) }, placeholder = "No limit", keyboardOptions = numberKeys)
+        Spacer(Modifier.height(10.dp))
+
+        Text("Max connections", color = c.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
+        GlassField(value = conn, onValueChange = { conn = it.filter(Char::isDigit).take(4) }, placeholder = "Default", keyboardOptions = numberKeys)
+        Spacer(Modifier.height(10.dp))
+
+        Text("Extra trackers", color = c.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
+        GlassField(
+            value = trackers,
+            onValueChange = { trackers = it },
+            placeholder = "udp://tracker... (space between)",
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done)
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Empty box = no limit. Added trackers help find more peers.",
+            color = c.textSecondary, fontSize = 11.sp
+        )
+
+        Spacer(Modifier.height(16.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            PillButton("Cancel", onClick = onDismiss, outlineRed = true, modifier = Modifier.weight(1f))
+            PillButton(
+                "Save",
+                onClick = {
+                    onSave(
+                        TorrentOptions(
+                            downKb = down.toIntOrNull() ?: 0,
+                            upKb = up.toIntOrNull() ?: 0,
+                            maxConnections = conn.toIntOrNull() ?: 0,
+                            trackers = trackers.split(' ', ',', '\n').map { it.trim() }
+                                .filter { it.contains("://") }
+                        )
+                    )
+                },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}

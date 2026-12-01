@@ -312,6 +312,9 @@ internal fun DetailsDialog(
     onOpenFolder: () -> Unit = {},
     onStopSeeding: () -> Unit = {},
     onRecheck: () -> Unit = {},
+    sequential: Boolean = false,
+    onSequentialChange: (Boolean) -> Unit = {},
+    onTorrentOptions: () -> Unit = {},
     onChangeLink: () -> Unit = {},
     loadFiles: suspend () -> List<TorrentFileInfo>? = { null },
     loadTrackers: suspend () -> List<TorrentTrackerInfo>? = { null }
@@ -481,6 +484,24 @@ internal fun DetailsDialog(
         // Force recheck: running, paused or seeding torrents (a finished torrent that is not shared has nothing to check)
         if (item.isTorrent && (!item.isCompleted || item.seeding != null) && item.state != DownloadState.CANCELED) {
             PillButton("Recheck files", onClick = onRecheck, modifier = Modifier.fillMaxWidth(), primary = false)
+            Spacer(Modifier.height(10.dp))
+        }
+        // Sequential download: only while the torrent is still downloading
+        if (item.isTorrent && !item.isCompleted && item.state != DownloadState.CANCELED) {
+            var seqOn by remember(item.id) { mutableStateOf(sequential) }
+            PillButton(
+                if (seqOn) "Sequential download: On" else "Sequential download: Off",
+                onClick = {
+                    seqOn = !seqOn
+                    onSequentialChange(seqOn)
+                },
+                modifier = Modifier.fillMaxWidth(), primary = seqOn
+            )
+            Spacer(Modifier.height(10.dp))
+        }
+        // Per-torrent options (speed limit, connection limit, custom trackers): while it is not finished
+        if (item.isTorrent && !item.isCompleted && item.state != DownloadState.CANCELED) {
+            PillButton("Torrent options", onClick = onTorrentOptions, modifier = Modifier.fillMaxWidth(), primary = false)
             Spacer(Modifier.height(10.dp))
         }
         if (item.isFolderTorrent) {

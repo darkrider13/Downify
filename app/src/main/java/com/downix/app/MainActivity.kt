@@ -408,6 +408,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** Stops sharing a finished torrent (its saved files stay on the phone). */
     fun stopSeeding(id: Long) = repo.stopSeeding(id)
     fun recheckTorrent(id: Long) = repo.recheckTorrent(id)
+    fun isTorrentSequential(id: Long): Boolean = repo.isTorrentSequential(id)
+    fun setTorrentSequential(id: Long, on: Boolean) = repo.setTorrentSequential(id, on)
+    fun torrentOptions(id: Long): TorrentOptions = repo.torrentOptions(id)
+    fun setTorrentOptions(id: Long, options: TorrentOptions) = repo.setTorrentOptions(id, options)
 
     /* ---------------------------- updates ---------------------------- */
 
@@ -455,6 +459,7 @@ private fun MainScreen(
     var detailsId by remember { mutableStateOf<Long?>(null) }
     var confirmDeleteFile by remember { mutableStateOf<DownloadItem?>(null) }
     var changeLinkItem by remember { mutableStateOf<DownloadItem?>(null) }
+    var torrentOptionsItem by remember { mutableStateOf<DownloadItem?>(null) }
     val visible = remember(downloads, filter, query) { applyListTools(downloads, filter, query) }
     val detailsItem = downloads.firstOrNull { it.id == detailsId }
 
@@ -638,7 +643,7 @@ private fun MainScreen(
     // The blur is switched on from the very same state that opens a popup, in the same frame (no waiting for the
     // popup window to register itself). It goes away in the same frame the popup closes.
     val popupOpen = showAdd || showMagnet || filesDialogId != null || showUpdate || detailsItem != null || confirmDeleteFile != null ||
-        changeLinkItem != null ||
+        changeLinkItem != null || torrentOptionsItem != null ||
         confirmRemove != null || (confirmBulk && downloads.any { it.id in selected }) ||
         confirmClear || confirmCancel != null || confirmRetry != null || confirmPause != null || confirmPauseAll != null
     Box(Modifier.fillMaxSize().blurWhen(popupOpen || PopupLayers.count > 0)) {
@@ -930,8 +935,30 @@ private fun MainScreen(
                 showToast("Checking files...")
             },
             onChangeLink = { changeLinkItem = detailsItem },
+            sequential = vm.isTorrentSequential(detailsItem.id),
+            onSequentialChange = { on ->
+                vm.setTorrentSequential(detailsItem.id, on)
+                showToast(if (on) "Sequential download on" else "Sequential download off")
+            },
+            onTorrentOptions = {
+                torrentOptionsItem = detailsItem
+                detailsId = null
+            },
             loadFiles = { vm.torrentFiles(detailsItem.id) },
             loadTrackers = { vm.torrentTrackers(detailsItem.id) }
+        )
+    }
+
+    torrentOptionsItem?.let { item ->
+        TorrentOptionsDialog(
+            name = item.fileName,
+            initial = vm.torrentOptions(item.id),
+            onDismiss = { torrentOptionsItem = null },
+            onSave = { options ->
+                vm.setTorrentOptions(item.id, options)
+                torrentOptionsItem = null
+                showToast("Torrent options saved")
+            }
         )
     }
 

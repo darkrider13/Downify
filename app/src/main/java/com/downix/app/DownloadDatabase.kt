@@ -492,6 +492,14 @@ class DownloadRepository private constructor(context: Context) {
     /** Force recheck of a torrent's files (details popup). */
     fun recheckTorrent(id: Long) = torrents.recheck(id)
 
+    /** Sequential download (pieces in order, for playing a video while it downloads). */
+    fun isTorrentSequential(id: Long): Boolean = torrents.isSequential(id)
+    fun setTorrentSequential(id: Long, on: Boolean) = torrents.setSequential(id, on)
+
+    /** Per-torrent options: speed limits, connection limit, extra trackers. */
+    fun torrentOptions(id: Long): TorrentOptions = torrents.getOptions(id)
+    fun setTorrentOptions(id: Long, options: TorrentOptions) = torrents.setOptions(id, options)
+
     fun stopAllSeeding() = torrents.stopAllSeeding()
 
     /** The same torrent (same info hash) that is already in the list, or null. */
