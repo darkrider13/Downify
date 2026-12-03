@@ -455,10 +455,13 @@ internal fun DetailsDialog(
             }
         }
         var drag by remember { mutableStateOf(0f) }
+        // A torrent fills its tabs AFTER the popup is already on screen (file list and trackers load a moment later),
+        // so a "fit the content" height would start small and then grow. Its body therefore has a fixed height from the
+        // very first frame. Plain downloads have nothing that loads late, so they keep fitting their content.
         Box(
             Modifier
                 .fillMaxWidth()
-                .heightIn(max = bodyHeight)
+                .then(if (item.isTorrent) Modifier.height(bodyHeight) else Modifier.heightIn(max = bodyHeight))
                 // swipe left / right to go to the next / previous tab
                 .pointerInput(tabs.size, tabIndex) {
                     detectHorizontalDragGestures(
