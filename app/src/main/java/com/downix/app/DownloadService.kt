@@ -393,7 +393,10 @@ class DownloadService : Service() {
         }
         // A new start request while idle: give the download time to show up as active.
         if (activeNow == 0) scheduleStop()
-        return START_NOT_STICKY
+        // STICKY: if the user swipes Downix away from Recents and the phone kills the process, Android starts this
+        // service again by itself. The repository then continues the interrupted downloads (auto-resume at start),
+        // and when nothing is left to do the service stops itself after a few seconds.
+        return START_STICKY
     }
 
     override fun onDestroy() {
