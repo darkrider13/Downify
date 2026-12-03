@@ -2097,7 +2097,8 @@ private fun AddLinkDialog(
         Spacer(Modifier.height(12.dp))
         // Status line: a short hint, the checking message, or the result of the check (fades between them).
         Crossfade(targetState = checking to probe, animationSpec = tween(180), label = "linkStatus") { (isChecking, result) ->
-            Row(Modifier.fillMaxWidth().heightIn(min = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+            // two lines of room: the result messages are 1 or 2 lines long, so the popup keeps the same height
+            Row(Modifier.fillMaxWidth().heightIn(min = 30.dp), verticalAlignment = Alignment.CenterVertically) {
                 when {
                     isChecking -> Text("Checking the link...", color = c.textSecondary, fontSize = 11.sp)
                     result != null -> {

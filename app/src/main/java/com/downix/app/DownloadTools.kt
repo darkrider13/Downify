@@ -5,6 +5,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.zIndex
 import android.content.ClipData
 import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
@@ -398,77 +401,103 @@ internal fun DetailsDialog(
                 add("Info")
             }
         }
-        var tab by remember { mutableStateOf(0) }
-        val tabIndex = tab.coerceIn(0, tabs.lastIndex)
+        // The chosen tab is remembered by its NAME: when the "Files" tab appears a moment later (the file list loads
+        // after the popup opens), the selection must not slide onto another tab.
+        var tabName by remember { mutableStateOf("Overview") }
+        val tabIndex = tabs.indexOf(tabName).coerceAtLeast(0)
         if (tabs.size > 1) {
             Spacer(Modifier.height(10.dp))
-            DetailTabs(tabs, tabIndex) { tab = it }
+            DetailTabs(tabs, tabIndex) { tabName = tabs[it] }
             Spacer(Modifier.height(4.dp))
         }
         // Trackers change while the torrent runs: refresh them every few seconds, but only while the Info tab is open.
         val infoOpen = item.isTorrent && tabs[tabIndex] == "Info"
+        // They are also read once when the popup opens, so the Info tab already has its final height when it is first shown.
         val trackers by produceState<List<TorrentTrackerInfo>?>(null, item.id, infoOpen) {
-            if (!infoOpen) return@produceState
-            while (true) {
-                value = loadTrackers()
+            if (!item.isTorrent) return@produceState
+            value = loadTrackers()
+            while (infoOpen) {
                 kotlinx.coroutines.delay(3000)
+                value = loadTrackers()
             }
         }
         val screenH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
         val bodyHeight = (screenH * 0.40f).dp.coerceIn(220.dp, 380.dp)
-        androidx.compose.runtime.key(tabs[tabIndex]) {
-            var drag by remember { mutableStateOf(0f) }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = bodyHeight)
-                    // swipe left / right to go to the next / previous tab
-                    .pointerInput(tabs.size, tabIndex) {
-                        detectHorizontalDragGestures(
-                            onDragStart = { drag = 0f },
-                            onDragEnd = {
-                                if (drag < -90f && tabIndex < tabs.lastIndex) tab = tabIndex + 1
-                                else if (drag > 90f && tabIndex > 0) tab = tabIndex - 1
-                            },
-                            onHorizontalDrag = { _, delta -> drag += delta }
-                        )
+        // All tabs are laid out on top of each other and only the chosen one is visible and touchable, so the body
+        // always has the height of the tallest tab and the centered popup does not jump when the tab changes.
+        val overviewRows = buildList<@Composable () -> Unit> {
+            add { DetailRow("Size", detailSize(item)) }
+            add { DetailRow("Added", dateText(item.createdAt)) }
+            add {
+                Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+                    Text("Status", color = Downix.colors.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(4.dp))
+                    StatusLine(item)
+                }
+            }
+            if (item.hasRunStats) {
+                add {
+                    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StatTile(DownixIcons.Gauge, "Avg speed", formatSpeed(item.avgSpeedBytesPerSec), Modifier.weight(1f))
+                        StatTile(DownixIcons.Clock, "Time taken", formatTaken(item.activeMs), Modifier.weight(1f))
                     }
-            ) {
-                when (tabs[tabIndex]) {
-                    // Same scrolling feel as the download cards: a lazy list whose rows fade and shrink at the edges.
-                    "Files" -> fileList?.let { TorrentFileList(it) }
-                    "Info" -> DetailLazyList(torrentInfoRows(item, trackers))
-                    else -> DetailLazyList(
-                        buildList<@Composable () -> Unit> {
-                            add { DetailRow("Size", detailSize(item)) }
-                            add { DetailRow("Added", dateText(item.createdAt)) }
-                            add {
-                                Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
-                                    Text("Status", color = Downix.colors.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                    Spacer(Modifier.height(4.dp))
-                                    StatusLine(item)
-                                }
-                            }
-                            if (item.hasRunStats) {
-                                add {
-                                    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        StatTile(DownixIcons.Gauge, "Avg speed", formatSpeed(item.avgSpeedBytesPerSec), Modifier.weight(1f))
-                                        StatTile(DownixIcons.Clock, "Time taken", formatTaken(item.activeMs), Modifier.weight(1f))
+                }
+            }
+            add {
+                DetailRow(
+                    "Saved to",
+                    if (item.isCompleted) "${SaveLocation.savedFolderLabel(item.savedUri)} / ${item.fileName}"
+                    else "Your download folder, when the download is finished"
+                )
+            }
+            if (item.state == DownloadState.FAILED && !item.error.isNullOrBlank()) {
+                add { DetailRow("Error", item.error) }
+            }
+        }
+        var drag by remember { mutableStateOf(0f) }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = bodyHeight)
+                // swipe left / right to go to the next / previous tab
+                .pointerInput(tabs.size, tabIndex) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { drag = 0f },
+                        onDragEnd = {
+                            if (drag < -90f && tabIndex < tabs.lastIndex) tabName = tabs[tabIndex + 1]
+                            else if (drag > 90f && tabIndex > 0) tabName = tabs[tabIndex - 1]
+                        },
+                        onHorizontalDrag = { _, delta -> drag += delta }
+                    )
+                }
+        ) {
+            tabs.forEachIndexed { i, name ->
+                val shown = i == tabIndex
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .zIndex(if (shown) 1f else 0f)
+                        .graphicsLayer { alpha = if (shown) 1f else 0f }
+                        .then(
+                            if (shown) Modifier
+                            else Modifier
+                                .clearAndSetSemantics { }
+                                // a hidden tab must never catch a touch
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                        }
                                     }
                                 }
-                            }
-                            add {
-                                DetailRow(
-                                    "Saved to",
-                                    if (item.isCompleted) "${SaveLocation.savedFolderLabel(item.savedUri)} / ${item.fileName}"
-                                    else "Your download folder, when the download is finished"
-                                )
-                            }
-                            if (item.state == DownloadState.FAILED && !item.error.isNullOrBlank()) {
-                                add { DetailRow("Error", item.error) }
-                            }
-                        }
-                    )
+                        )
+                ) {
+                    when (name) {
+                        // Same scrolling feel as the download cards: a lazy list whose rows fade and shrink at the edges.
+                        "Files" -> fileList?.let { TorrentFileList(it) }
+                        "Info" -> DetailLazyList(torrentInfoRows(item, trackers))
+                        else -> DetailLazyList(overviewRows)
+                    }
                 }
             }
         }

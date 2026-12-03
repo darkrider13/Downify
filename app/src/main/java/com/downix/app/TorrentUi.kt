@@ -231,7 +231,8 @@ internal fun MagnetDialog(
         }
 
         Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        // Room for two lines is always kept: the hints are 1 or 2 lines long and the popup must not change its height between them.
+        Row(Modifier.fillMaxWidth().heightIn(min = 30.dp), verticalAlignment = Alignment.CenterVertically) {
             val message = when {
                 checking -> "Checking the link..."
                 checked -> "Magnet link looks good. Name and size appear once the download starts."
