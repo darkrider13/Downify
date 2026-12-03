@@ -646,10 +646,12 @@ private fun MainScreen(
     LaunchedEffect(anyActive) {
         if (!anyActive) return@LaunchedEffect
         val prefs = context.getSharedPreferences("downix_prefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("battery_asked", false)) return@LaunchedEffect
+        // asked at most 3 times (one per app start with a running download) while the phone still limits Downix
+        val asked = prefs.getInt("battery_ask_count", if (prefs.getBoolean("battery_asked", false)) 1 else 0)
+        if (asked >= 3) return@LaunchedEffect
         val power = context.getSystemService(PowerManager::class.java) ?: return@LaunchedEffect
         if (power.isIgnoringBatteryOptimizations(context.packageName)) return@LaunchedEffect
-        prefs.edit().putBoolean("battery_asked", true).apply()
+        prefs.edit().putInt("battery_ask_count", asked + 1).apply()
         delay(800)
         runCatching {
             context.startActivity(
@@ -2319,6 +2321,14 @@ private fun SettingsScreen(
         }
     }
 
+    // Battery: is Downix allowed to run without limits in the background? (re-checked every time we come back)
+    val powerManager = remember { context.getSystemService(PowerManager::class.java) }
+    var unrestricted by remember { mutableStateOf(powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: true) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        unrestricted = powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+        onPauseOrDispose { }
+    }
+
     // The full screen sits on top of the list: swallow touches so nothing behind it reacts.
     Box(
         Modifier
@@ -2386,6 +2396,28 @@ private fun SettingsScreen(
                                     max = AppSettings.MAX_PARALLEL,
                                     onChange = { onApply(settings.copy(maxParallel = it)) }
                                 )
+                            }
+                            SettingDivider()
+                            SettingRow(
+                                title = "Background downloads",
+                                subtitle = if (unrestricted) "Full speed with the screen off"
+                                else "Battery is optimized, speed can drop with the screen off"
+                            ) {
+                                if (!unrestricted) {
+                                    PillButton(
+                                        "Allow",
+                                        onClick = {
+                                            val pkg = Uri.parse("package:${context.packageName}")
+                                            runCatching {
+                                                context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg))
+                                            }.onFailure {
+                                                runCatching {
+                                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                                }.onFailure { showMessage("Open phone Settings, Apps, Downix, Battery, Unrestricted") }
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         }
 
