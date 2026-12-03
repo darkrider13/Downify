@@ -729,7 +729,7 @@ private fun MainScreen(
                 if (!listLoaded) {
                     // still reading the list: show nothing for a moment
                 } else if (downloads.isEmpty()) {
-                    EmptyState(Modifier.align(Alignment.Center))
+                    EmptyState(SaveLocation.folderLabel(settings.downloadFolder), Modifier.align(Alignment.Center))
                 } else if (visible.isEmpty()) {
                     EmptyListMessage(filter, query, Modifier.align(Alignment.Center))
                 } else {
@@ -1257,7 +1257,7 @@ private fun NormalHeader(
 }
 
 @Composable
-private fun EmptyState(modifier: Modifier = Modifier) {
+private fun EmptyState(folderName: String, modifier: Modifier = Modifier) {
     val c = Downix.colors
     Column(modifier.padding(horizontal = 44.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Icon(Icons.Rounded.CloudDownload, null, tint = c.text, modifier = Modifier.size(48.dp))
@@ -1265,7 +1265,14 @@ private fun EmptyState(modifier: Modifier = Modifier) {
         Text("No downloads yet", color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))
         Text(
-            "Tap + and paste a file link. Finished files are saved in your download folder.",
+            // the folder name follows the folder chosen in Settings (Movies, Downloads, SD card / Movies ...)
+            text = androidx.compose.ui.text.buildAnnotatedString {
+                append("Tap + and paste a file link. Finished files are saved in your ")
+                pushStyle(androidx.compose.ui.text.SpanStyle(color = c.text, fontWeight = FontWeight.Bold))
+                append(folderName)
+                pop()
+                append(" folder.")
+            },
             color = c.textSecondary,
             fontSize = 12.sp,
             lineHeight = 17.sp,
