@@ -2400,23 +2400,27 @@ private fun SettingsScreen(
                             SettingDivider()
                             SettingRow(
                                 title = "Background downloads",
-                                subtitle = if (unrestricted) "Full speed with the screen off"
-                                else "Battery is optimized, speed can drop with the screen off"
+                                subtitle = if (unrestricted) "On: full speed with the screen off"
+                                else "Off: battery is optimized, speed can drop with the screen off"
                             ) {
-                                if (!unrestricted) {
-                                    PillButton(
-                                        "Allow",
-                                        onClick = {
-                                            val pkg = Uri.parse("package:${context.packageName}")
+                                GlassSwitch(unrestricted) { wantOn ->
+                                    if (wantOn) {
+                                        // ON: the system shows its own "Allow Downix to run in background?" box.
+                                        val pkg = Uri.parse("package:${context.packageName}")
+                                        runCatching {
+                                            context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg))
+                                        }.onFailure {
                                             runCatching {
-                                                context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg))
-                                            }.onFailure {
-                                                runCatching {
-                                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                                                }.onFailure { showMessage("Open phone Settings, Apps, Downix, Battery, Unrestricted") }
-                                            }
+                                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                            }.onFailure { showMessage("Open phone Settings, Apps, Downix, Battery, Unrestricted") }
                                         }
-                                    )
+                                    } else {
+                                        // OFF: Android does not let an app take this permission back by itself,
+                                        // so open the system list where Downix can be set to "Optimized".
+                                        runCatching {
+                                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                        }.onFailure { showMessage("Open phone Settings, Apps, Downix, Battery, Optimized") }
+                                    }
                                 }
                             }
                         }
