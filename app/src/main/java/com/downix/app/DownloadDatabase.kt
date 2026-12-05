@@ -259,7 +259,8 @@ private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null
             state = DownloadState.DOWNLOADING,
             speedBytesPerSec = live.speedBytesPerSec,
             savedUri = savedUri,
-            error = if (itemKind == DownloadKind.TORRENT) live.error else null, // "No peers found" hint
+            // torrents: "No peers found" hint; links: only the "Creating file..." text (shown instead of "Connecting")
+            error = if (itemKind == DownloadKind.TORRENT) live.error else live.error?.takeIf { it == DownloadEngine.CREATING_FILE },
             createdAt = createdAt,
             savingPercent = live.savingPercent,
             kind = itemKind,
@@ -491,6 +492,9 @@ class DownloadRepository private constructor(context: Context) {
 
     /** The user's file choice: these file indexes are downloaded, the rest are skipped. */
     fun applyTorrentSelection(id: Long, selected: Set<Int>) = torrents.applySelection(id, selected)
+
+    /** The half file of a running / paused link download, or null (picked folder, Android 9-, torrents, not started). */
+    fun partialUri(id: Long): String? = engine.partialUri(id)
 
     /** Stops sharing a finished torrent (the saved files stay on the phone). */
     fun stopSeeding(id: Long) = torrents.stopSeeding(id)

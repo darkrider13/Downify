@@ -319,6 +319,7 @@ internal fun DetailsDialog(
     onSequentialChange: (Boolean) -> Unit = {},
     onTorrentOptions: () -> Unit = {},
     onChangeLink: () -> Unit = {},
+    partialUri: () -> String? = { null },
     loadFiles: suspend () -> List<TorrentFileInfo>? = { null },
     loadTrackers: suspend () -> List<TorrentTrackerInfo>? = { null }
 ) {
@@ -548,6 +549,20 @@ internal fun DetailsDialog(
                 }
             }
             Spacer(Modifier.height(14.dp))
+        }
+        // Play the half file while it is still downloading (link downloads saved straight into Downloads).
+        val partial = remember(item.id, item.state) {
+            if (!item.isTorrent && !item.isCompleted && item.downloadedBytes > 0 &&
+                (item.state == DownloadState.DOWNLOADING || item.state == DownloadState.PAUSED || item.state == DownloadState.WAITING)
+            ) partialUri() else null
+        }
+        if (partial != null) {
+            PillButton(
+                "Play now (partly downloaded)",
+                onClick = { openSavedFile(context, partial, item.fileName) },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(10.dp))
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             // A link that expired (or was blocked) can get a new address and continue the same half file.

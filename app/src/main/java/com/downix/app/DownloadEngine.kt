@@ -465,6 +465,9 @@ class DownloadEngine(
         }
     }
 
+    /** The half file of a direct-mode download (visible in Downloads, can be played while downloading), or null. */
+    fun partialUri(id: Long): String? = loadTarget(id)?.toString()
+
     fun isRunning(id: Long): Boolean = jobs[id]?.isActive == true && sessions[id]?.stop == null
 
     /** Bytes already stored in the .part file (what resume will continue from). */
@@ -593,7 +596,11 @@ class DownloadEngine(
             } catch (e: Exception) {
                 0
             }
-            if (updated <= 0) {
+            // The file is already visible (not pending), so "nothing to update" is fine when it is still there.
+            val stillThere = updated > 0 || runCatching {
+                appContext.contentResolver.openFileDescriptor(done.uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+            if (!stillThere) {
                 deleteWork(id) // the file is gone: the next Retry downloads it again, cleanly
                 throw FatalDownloadException("The file was removed before it was finished. Tap Retry to download it again.")
             }
@@ -722,6 +729,9 @@ class DownloadEngine(
         // Room for the missing bytes, plus (copy mode only) the second copy made while saving.
         val copyRoom = if (goesDirect) 0L else roomForCopy(total)
         if (free < (total - plan.progress()) + copyRoom + MIN_FREE_SPACE) throw FatalDownloadException("Not enough storage space")
+        // Like IDM / ABDM: the full-size file is created first, and the card says so ("Creating file...") until the
+        // connections start. The next progress update (from the connections) replaces this text.
+        publish(id, DownloadState.DOWNLOADING, plan.progress(), 0L, error = CREATING_FILE)
         if (target == null && goesDirect) {
             target = createTarget(id, meta.fileName, meta.mime) // null = Android refused: copy mode is used instead
         }
@@ -760,8 +770,9 @@ class DownloadEngine(
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && saveFolder.isBlank()
 
     /**
-     * Creates the final file in Downloads as a "pending" entry (nobody else sees it until it is finished) and
-     * remembers it, so pause / resume / app restart continue in the same file. null = it could not be created.
+     * Creates the final file in Downloads and remembers it, so pause / resume / app restart continue in the same file.
+     * It is NOT "pending": other apps (video players, file managers) can already see and open the half file, like in IDM /
+     * ABDM, so a video can be played while it is still downloading. null = it could not be created.
      */
     private fun createTarget(id: Long, name: String, mime: String?): Uri? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
@@ -771,11 +782,7 @@ class DownloadEngine(
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
                 put(MediaStore.Downloads.MIME_TYPE, type)
                 put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    // Android removes a forgotten pending file after 7 days; a long paused download keeps it for 60.
-                    put(MediaStore.MediaColumns.DATE_EXPIRES, System.currentTimeMillis() / 1000 + 60L * 24 * 3600)
-                }
+                put(MediaStore.Downloads.IS_PENDING, 0)
             }
             val uri = appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             if (uri != null) targetFile(id).writeText(uri.toString())
@@ -798,6 +805,12 @@ class DownloadEngine(
             null
         } ?: throw FileChangedException("The partly downloaded file is gone") // deleted by the user / expired: start again
 
+        // A half file that an older version created as "pending" is made visible too (see createTarget).
+        runCatching {
+            appContext.contentResolver.update(
+                uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null
+            )
+        }
         pfd.use {
             val fd = it.fileDescriptor
             try {
@@ -1477,6 +1490,8 @@ class DownloadEngine(
         private const val START_CONNECTIONS = 8             // connections a download starts with
         private const val MAX_CONNECTIONS = 16               // never more than this, even when it still gets faster
         private const val ADAPT_MS = 6_000L                  // how often the number of connections is reconsidered
+        /** Shown on the card while the full-size file is being created, before the first byte arrives. */
+        const val CREATING_FILE = "Creating file..."
         private const val RECOVER_MS = 15_000L               // a lowered connection limit may grow again after this quiet time
         private const val QUIET_MS = 15_000L                 // no new connections for this long after one hung
         private const val MOVING_MS = 5_000L                 // data arrived within this time = others are fine

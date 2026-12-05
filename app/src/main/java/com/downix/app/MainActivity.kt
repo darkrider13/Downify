@@ -412,6 +412,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Stops sharing a finished torrent (its saved files stay on the phone). */
     fun stopSeeding(id: Long) = repo.stopSeeding(id)
+    fun partialUri(id: Long): String? = repo.partialUri(id)
     fun recheckTorrent(id: Long) = repo.recheckTorrent(id)
     fun isTorrentSequential(id: Long): Boolean = repo.isTorrentSequential(id)
     fun setTorrentSequential(id: Long, on: Boolean) = repo.setTorrentSequential(id, on)
@@ -949,6 +950,7 @@ private fun MainScreen(
                 showToast("Checking files...")
             },
             onChangeLink = { changeLinkItem = detailsItem },
+            partialUri = { vm.partialUri(detailsItem.id) },
             sequential = vm.isTorrentSequential(detailsItem.id),
             onSequentialChange = { on ->
                 vm.setTorrentSequential(detailsItem.id, on)
