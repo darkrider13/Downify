@@ -911,6 +911,7 @@ class DownloadEngine(
                 var speed = 0L
                 var speedAtRaise = 0L
                 var lastRecoverAt = lastTick
+                var lastKickAt = 0L
                 var prevRead = session.readNs.get()
                 var prevWrite = session.writeNs.get()
                 var diskShare = -1L // smoothed share (0..100) of connection time spent writing to storage
@@ -927,6 +928,14 @@ class DownloadEngine(
                     lastTick = now
                     lastBytes = bytes
                     val silent = now - lastMoveAt.get() >= STALL_NOTICE_MS
+                    // Stuck with no data at all (a network switch, a Wi-Fi sleep or a half-dead socket leaves old
+                    // connections that never answer): throw the old sockets away and cut the running requests, so the
+                    // pieces reconnect on brand new connections instead of sitting at "Connecting".
+                    if (now - lastMoveAt.get() >= STALL_KICK_MS && now - lastKickAt >= STALL_KICK_MS) {
+                        lastKickAt = now
+                        runCatching { client.connectionPool.evictAll() }
+                        session.calls.forEach { runCatching { it.cancel() } }
+                    }
                     metas[id]?.conns = active.get()
                     run {
                         val r = session.readNs.get()
@@ -1316,11 +1325,15 @@ class DownloadEngine(
     /** The file's "version stamp" (ETag / Last-Modified) seen when the download started. */
     private fun validatorFile(id: Long): File = workFile(id, "ver")
 
-    /** The server's version stamp of the file: a strong ETag, else Last-Modified. null = the server gives none. */
+    /**
+     * The server's version stamp of the file: a strong ETag. null = the server gives none.
+     * Last-Modified is NOT used: streaming / generated-on-the-fly links often send a different Last-Modified on
+     * every request, which made a resume look like "the file changed" and restarted a 90% download from zero.
+     * The file size (Content-Range) is still checked on every answer, so another file is still noticed.
+     */
     private fun validatorOf(resp: Response): String? {
         val etag = resp.header("ETag")?.trim()
-        if (!etag.isNullOrEmpty() && !etag.startsWith("W/")) return etag
-        return resp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
+        return if (!etag.isNullOrEmpty() && !etag.startsWith("W/")) etag else null
     }
 
     private fun loadValidator(id: Long): String? = runCatching {
@@ -1502,6 +1515,7 @@ class DownloadEngine(
         private const val QUIET_MS = 15_000L                 // no new connections for this long after one hung
         private const val MOVING_MS = 5_000L                 // data arrived within this time = others are fine
         private const val STALL_NOTICE_MS = 6_000L           // no data this long = tell the user
+        private const val STALL_KICK_MS = 12_000L            // no data this long = drop old sockets and reconnect
         private const val MULTI_MIN_BYTES = 4L * 1024 * 1024 // smaller files use one connection
         private const val MIN_PIECE = 1L * 1024 * 1024      // smallest first piece of a multi-connection download
         private const val RAMP_MS = 150L                     // pause between opening the connections
