@@ -46,8 +46,8 @@ private fun percentText(state: UpdateState.Downloading): String =
 internal fun UpdateBanner(state: UpdateState, onClick: () -> Unit) {
     val (title, subtitle) = when (state) {
         is UpdateState.Downloading -> "Downloading update" to percentText(state)
-        is UpdateState.ReadyToInstall -> "Update ready" to "Tap to install Downix ${state.info.versionName}"
-        is UpdateState.Available -> "Update available" to "Downix ${state.info.versionName} is ready to download"
+        is UpdateState.ReadyToInstall -> "Update ready" to "Tap to install Downify ${state.info.versionName}"
+        is UpdateState.Available -> "Update available" to "Downify ${state.info.versionName} is ready to download"
         else -> "Update" to ""
     }
     Row(
@@ -81,7 +81,7 @@ internal fun UpdateDialog(
     val c = Downix.colors
     val info = state.info()
     val title = when {
-        info == null -> "Downix is up to date"
+        info == null -> "Downify is up to date"
         state is UpdateState.ReadyToInstall -> "Ready to install"
         state is UpdateState.Downloading -> "Downloading update"
         state is UpdateState.Error -> "Update problem"
@@ -96,7 +96,7 @@ internal fun UpdateDialog(
         }
 
         val size = if (info.apkSize > 0) "  |  ${formatBytes(info.apkSize)}" else ""
-        Text("Downix ${info.versionName}$size", color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text("Downify ${info.versionName}$size", color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         Text("You have ${BuildConfig.VERSION_NAME}", color = c.textSecondary, fontSize = 11.sp)
 
         Spacer(Modifier.height(10.dp))
@@ -179,7 +179,7 @@ internal fun UpdateSettingsRow(
         state is UpdateState.Downloading -> "Version ${state.info.versionName} is available"
         state is UpdateState.ReadyToInstall -> "Version ${state.info.versionName} is available"
         state is UpdateState.Error -> state.message
-        else -> "Downix ${BuildConfig.VERSION_NAME}"
+        else -> "Downify ${BuildConfig.VERSION_NAME}"
     }
     SettingRow(title = "Check now", subtitle = subtitle) {
         when {

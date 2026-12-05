@@ -1933,6 +1933,8 @@ private fun AddLinkDialog(
     val focus = remember { FocusRequester() }
     var text by remember { mutableStateOf(initial) }
     var name by remember { mutableStateOf("") }
+    // true once the person typed their own file name; then the name found from the link is never put over it
+    var nameEditedByUser by remember { mutableStateOf(false) }
     var showError by remember { mutableStateOf(false) }
     var duplicate by remember { mutableStateOf<DownloadItem?>(null) }
     var checking by remember { mutableStateOf(false) }
@@ -1960,7 +1962,11 @@ private fun AddLinkDialog(
             if (remaining > 0) delay(remaining)
             checking = false
             // Ignore the answer if the link was edited while checking.
-            if (value == text.trim()) probe = result
+            if (value == text.trim()) {
+                probe = result
+                // Show the real file name of the link in the name box (unless the person wrote their own).
+                if (!nameEditedByUser) name = result.fileName.orEmpty()
+            }
         }
     }
 
@@ -1971,6 +1977,7 @@ private fun AddLinkDialog(
         showError = false
         duplicate = null
         probe = null
+        if (!nameEditedByUser) name = "" // old link's name must not stay for a new link
     }
 
     /** A pasted (or prefilled) link connects by itself, no tap on Connect needed. */
@@ -1992,7 +1999,8 @@ private fun AddLinkDialog(
             return
         }
         if (!canDownload) return
-        val customName = name.trim().ifBlank { null }
+        // Own name only if the person typed it; otherwise the engine takes the server's name (same as shown).
+        val customName = if (nameEditedByUser) name.trim().ifBlank { null } else null
         if (skipDuplicateCheck) {
             onSubmit(value, customName)
             return
@@ -2075,8 +2083,11 @@ private fun AddLinkDialog(
         Spacer(Modifier.height(10.dp))
         GlassField(
             value = name,
-            onValueChange = { name = it },
-            placeholder = "File name (optional)",
+            onValueChange = {
+                name = it
+                nameEditedByUser = it.isNotBlank()
+            },
+            placeholder = if (checking) "Getting file name..." else "File name",
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
             keyboardActions = KeyboardActions(onGo = { if (canDownload) submit() else connect() })
         )
@@ -2408,21 +2419,21 @@ private fun SettingsScreen(
                             ) {
                                 GlassSwitch(unrestricted) { wantOn ->
                                     if (wantOn) {
-                                        // ON: the system shows its own "Allow Downix to run in background?" box.
+                                        // ON: the system shows its own "Allow Downify to run in background?" box.
                                         val pkg = Uri.parse("package:${context.packageName}")
                                         runCatching {
                                             context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg))
                                         }.onFailure {
                                             runCatching {
                                                 context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                                            }.onFailure { showMessage("Open phone Settings, Apps, Downix, Battery, Unrestricted") }
+                                            }.onFailure { showMessage("Open phone Settings, Apps, Downify, Battery, Unrestricted") }
                                         }
                                     } else {
                                         // OFF: Android does not let an app take this permission back by itself,
                                         // so open the system list where Downix can be set to "Optimized".
                                         runCatching {
                                             context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                                        }.onFailure { showMessage("Open phone Settings, Apps, Downix, Battery, Optimized") }
+                                        }.onFailure { showMessage("Open phone Settings, Apps, Downify, Battery, Optimized") }
                                     }
                                 }
                             }
@@ -2725,7 +2736,7 @@ private fun appVersion(context: Context): String = try {
 private fun installUpdate(context: Context, vm: MainViewModel, onMessage: (String) -> Unit) {
     when (vm.installUpdate(context)) {
         InstallStart.STARTED -> Unit
-        InstallStart.NEEDS_PERMISSION -> onMessage("Allow Downix to install apps, then come back and tap Install")
+        InstallStart.NEEDS_PERMISSION -> onMessage("Allow Downify to install apps, then come back and tap Install")
         InstallStart.FAILED -> onMessage("Could not start the installer")
     }
 }

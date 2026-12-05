@@ -158,7 +158,7 @@ class UpdateManager private constructor(context: Context) {
         val tag = noRedirect.newCall(
             Request.Builder()
                 .url("https://github.com/$repo/releases/latest")
-                .header("User-Agent", "Downix/${BuildConfig.VERSION_NAME}")
+                .header("User-Agent", "Downify/${BuildConfig.VERSION_NAME}")
                 .build()
         ).execute().use { response ->
             when {
@@ -176,7 +176,7 @@ class UpdateManager private constructor(context: Context) {
         val html = client.newCall(
             Request.Builder()
                 .url("https://github.com/$repo/releases/expanded_assets/$tag")
-                .header("User-Agent", "Downix/${BuildConfig.VERSION_NAME}")
+                .header("User-Agent", "Downify/${BuildConfig.VERSION_NAME}")
                 .build()
         ).execute().use { response ->
             if (!response.isSuccessful) throw UpdateException("Update server problem (${response.code})")
@@ -208,7 +208,7 @@ class UpdateManager private constructor(context: Context) {
             .url("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest")
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "Downix/${BuildConfig.VERSION_NAME}")
+            .header("User-Agent", "Downify/${BuildConfig.VERSION_NAME}")
             .build()
         return client.newCall(request).execute().use { response ->
             when {
@@ -226,7 +226,7 @@ class UpdateManager private constructor(context: Context) {
         var apkUrl = ""
         var apkSize = 0L
         if (assets != null) {
-            // Each release holds one APK per CPU type (Downix-<version>-<abi>.apk): take the one that fits this phone,
+            // Each release holds one APK per CPU type (Downify-<version>-<abi>.apk): take the one that fits this phone,
             // trying the phone's CPU types in its own order of preference. Old releases have a single universal APK.
             val apks = (0 until assets.length())
                 .mapNotNull { assets.optJSONObject(it) }
@@ -284,7 +284,7 @@ class UpdateManager private constructor(context: Context) {
 
             val request = Request.Builder()
                 .url(info.apkUrl)
-                .header("User-Agent", "Downix/${BuildConfig.VERSION_NAME}")
+                .header("User-Agent", "Downify/${BuildConfig.VERSION_NAME}")
                 .build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw UpdateException("Download failed (${response.code})")
@@ -331,7 +331,7 @@ class UpdateManager private constructor(context: Context) {
         val pm = app.packageManager
         val archive = pm.getPackageArchiveInfo(file.absolutePath, signatureFlags)
             ?: return "The downloaded file is not a valid app"
-        if (archive.packageName != app.packageName) return "The downloaded file is not Downix"
+        if (archive.packageName != app.packageName) return "The downloaded file is not Downify"
 
         val installed = try {
             pm.getPackageInfo(app.packageName, signatureFlags)
@@ -345,7 +345,7 @@ class UpdateManager private constructor(context: Context) {
         val newSigners = signersOf(archive)
         val oldSigners = signersOf(installed)
         if (newSigners.isNotEmpty() && oldSigners.isNotEmpty() && newSigners != oldSigners) {
-            return "This update is signed with a different key, so Android cannot install it over your current Downix"
+            return "This update is signed with a different key, so Android cannot install it over your current Downify"
         }
         return null
     }
@@ -417,7 +417,7 @@ class UpdateManager private constructor(context: Context) {
         }
     }
 
-    private fun targetFile(info: UpdateInfo) = File(updatesDir, "Downix-${info.versionName}.apk")
+    private fun targetFile(info: UpdateInfo) = File(updatesDir, "Downify-${info.versionName}.apk")
 
     private fun cleanupFiles() {
         updatesDir.listFiles()?.forEach { it.delete() }

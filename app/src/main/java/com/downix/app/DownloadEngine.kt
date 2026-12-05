@@ -1560,7 +1560,7 @@ class DownloadEngine(
             return sanitize(segment?.let { Uri.decode(it) } ?: "")
         }
 
-        private fun fileNameFromHeaders(resp: Response, mime: String?): String {
+        internal fun fileNameFromHeaders(resp: Response, mime: String?): String {
             val cd = resp.header("Content-Disposition")
             val fromStar = cd?.let {
                 Regex("filename\\*\\s*=\\s*[^']*''([^;]+)", RegexOption.IGNORE_CASE)
