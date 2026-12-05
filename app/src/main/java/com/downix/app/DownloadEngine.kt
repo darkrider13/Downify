@@ -414,6 +414,12 @@ class DownloadEngine(
                         // retries start counting from zero again (a long download may drop many times).
                         val now = partialBytes(id)
                         if (now > lastBytes) attempt = 0
+                        else {
+                            // Nothing new arrived and the whole try broke: the server may be blocking or resetting
+                            // because of too many connections at once. Try again with fewer (halved, down to 1);
+                            // the progress loop raises the number again later when the server allows more.
+                            learnedLimit[id] = ((learnedLimit[id] ?: START_CONNECTIONS) / 2).coerceAtLeast(1)
+                        }
                         lastBytes = now
                         if (attempt >= RETRY_DELAYS_SEC.size) throw e
                         val wait = RETRY_DELAYS_SEC[attempt]
