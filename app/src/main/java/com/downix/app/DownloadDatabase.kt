@@ -211,7 +211,9 @@ data class DownloadItem(
     val seeding: SeedStats? = null, // finished torrent that is still being shared (live only)
     val resumable: Boolean? = null,  // links: false = the server can not resume, pause loses progress; null = unknown
     val activeMs: Long = 0L,         // saved running time (pauses not counted)
-    val clockOrigin: Long = -1L      // while running: SystemClock.elapsedRealtime() minus the running time; -1 = not running
+    val clockOrigin: Long = -1L,     // while running: SystemClock.elapsedRealtime() minus the running time; -1 = not running
+    val connections: Int = 0,        // links: connections open right now (live only)
+    val connNote: String? = null     // links: why the connection limit changed (live only)
 ) {
     /** A finished download that has a recorded running time (older downloads have none, so they show no stats). */
     val hasRunStats: Boolean get() = isCompleted && activeMs > 0L
@@ -269,7 +271,9 @@ private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null
             seeding = seed,
             resumable = live.resumable ?: resumable,
             activeMs = activeMs,
-            clockOrigin = clockOrigin ?: -1L
+            clockOrigin = clockOrigin ?: -1L,
+            connections = live.connections,
+            connNote = live.connNote
         )
     } else {
         DownloadItem(

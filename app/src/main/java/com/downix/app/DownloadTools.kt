@@ -453,6 +453,15 @@ internal fun DetailsDialog(
             if (item.state == DownloadState.FAILED && !item.error.isNullOrBlank()) {
                 add { DetailRow("Error", item.error) }
             }
+            // Links: how many connections the engine uses right now (helps to understand a low speed).
+            if (!item.isTorrent && item.state == DownloadState.DOWNLOADING && item.connections > 0) {
+                add {
+                    DetailRow(
+                        "Connections",
+                        "${item.connections} open" + (item.connNote?.let { "\n$it" } ?: "")
+                    )
+                }
+            }
         }
         var drag by remember { mutableStateOf(0f) }
         // A torrent fills its tabs AFTER the popup is already on screen (file list and trackers load a moment later),

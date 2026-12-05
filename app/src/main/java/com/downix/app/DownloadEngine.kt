@@ -92,7 +92,9 @@ data class DownloadUpdate(
     val peerTotal: Int = 0,            // torrents only: peers known in the swarm (connected + not connected)
     val seedTotal: Int = 0,            // torrents only: seeds known in the swarm (connected + not connected)
     val folderRef: String? = null,     // torrents only, set when COMPLETED: folder of a multi-file torrent
-    val resumable: Boolean? = null     // links only: can the server continue a half file? null = not known (yet)
+    val resumable: Boolean? = null,    // links only: can the server continue a half file? null = not known (yet)
+    val connections: Int = 0,          // links only: connections open right now (multi-connection download)
+    val connNote: String? = null       // links only: why the connection limit was lowered / raised (for the Details popup)
 ) {
     val hasKnownSize: Boolean get() = totalBytes > 0
     val progress: Float
@@ -283,7 +285,9 @@ class DownloadEngine(
         @Volatile var fileName: String,
         @Volatile var total: Long,
         @Volatile var mime: String? = null,
-        @Volatile var resumable: Boolean? = null
+        @Volatile var resumable: Boolean? = null,
+        @Volatile var conns: Int = 0,
+        @Volatile var connNote: String? = null
     )
 
     private val appContext = context.applicationContext
@@ -828,7 +832,7 @@ class DownloadEngine(
             val lastHangAt = AtomicLong(0L)
             val workers = CopyOnWriteArrayList<Deferred<Unit>>()
 
-            fun noteHang() {
+            fun noteHang(reason: String) {
                 val now = SystemClock.elapsedRealtime()
                 lastHangAt.set(now)
                 // Others still receive data = the server does not serve more connections than it has now.
@@ -839,6 +843,8 @@ class DownloadEngine(
                     if (better < ceiling.get()) {
                         ceiling.set(better)
                         learnedLimit[id] = better
+                        // For the Details popup: shows why the speed may be lower (and that it tries again later).
+                        metas[id]?.connNote = "Limit lowered to $better ($reason). Tries more again later."
                     }
                 }
             }
@@ -857,7 +863,8 @@ class DownloadEngine(
                             fetchPiece(url, session, piece, channel, canRetire, plan.total, version)
                         } catch (e: IOException) {
                             plan.release(piece)
-                            if (e is HungConnectionException || (e is HttpStatusException && e.code in FALLBACK_CODES)) noteHang()
+                            if (e is HungConnectionException) noteHang("no answer")
+                            else if (e is HttpStatusException && e.code in FALLBACK_CODES) noteHang("HTTP ${e.code}")
                             if (canRetire && e !is FatalDownloadException && e !is FileChangedException) break
                             throw e
                         }
@@ -880,6 +887,7 @@ class DownloadEngine(
                 var lastAdapt = lastTick
                 var speed = 0L
                 var speedAtRaise = 0L
+                var lastRecoverAt = lastTick
                 publish(id, DownloadState.DOWNLOADING, lastBytes, 0L)
                 while (true) {
                     delay(TICK_MS)
@@ -893,6 +901,7 @@ class DownloadEngine(
                     lastTick = now
                     lastBytes = bytes
                     val silent = now - lastMoveAt.get() >= STALL_NOTICE_MS
+                    metas[id]?.conns = active.get()
                     publish(
                         id, DownloadState.DOWNLOADING, bytes, speed,
                         error = if (silent) "No data · reconnecting" else null
@@ -906,6 +915,20 @@ class DownloadEngine(
                     }
                     if (now - lastAdapt >= ADAPT_MS) {
                         lastAdapt = now
+                        // A lowered limit is NOT forever: one slow start (a cold server, a short block) must not cap this
+                        // download for good. After a quiet time the limit may grow again; it is only used when it really
+                        // makes the download faster (the raise below checks the speed).
+                        if (ceiling.get() < MAX_CONNECTIONS &&
+                            now - lastHangAt.get() > RECOVER_MS &&
+                            now - lastRecoverAt >= RECOVER_MS
+                        ) {
+                            val up = minOf(MAX_CONNECTIONS, ceiling.get() + 2)
+                            ceiling.set(up)
+                            learnedLimit[id] = up
+                            speedAtRaise = 0L
+                            lastRecoverAt = now
+                            metas[id]?.connNote = "Limit raised to $up again (testing if the server allows more)."
+                        }
                         if (plan.hasWork()) {
                             val free = limit.get() - active.get()
                             if (free > 0) {
@@ -1212,7 +1235,9 @@ class DownloadEngine(
                 savedUri = savedUri,
                 error = error,
                 savingPercent = savingPercent,
-                resumable = meta?.resumable
+                resumable = meta?.resumable,
+                connections = meta?.conns ?: 0,
+                connNote = meta?.connNote
             )
         )
     }
@@ -1281,6 +1306,7 @@ class DownloadEngine(
         File(segFile(id).parentFile, segFile(id).name + ".tmp").delete()
         targetFile(id).delete()
         validatorFile(id).delete()
+        learnedLimit.remove(id)
     }
 
     /** Deletes every work file of a download, and the unfinished ("pending") file in Downloads of a direct-mode download. */
@@ -1426,6 +1452,7 @@ class DownloadEngine(
         private const val START_CONNECTIONS = 8             // connections a download starts with
         private const val MAX_CONNECTIONS = 16               // never more than this, even when it still gets faster
         private const val ADAPT_MS = 6_000L                  // how often the number of connections is reconsidered
+        private const val RECOVER_MS = 15_000L               // a lowered connection limit may grow again after this quiet time
         private const val QUIET_MS = 15_000L                 // no new connections for this long after one hung
         private const val MOVING_MS = 5_000L                 // data arrived within this time = others are fine
         private const val STALL_NOTICE_MS = 6_000L           // no data this long = tell the user
