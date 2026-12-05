@@ -154,28 +154,41 @@ class UpdateManager private constructor(context: Context) {
         val repo = BuildConfig.UPDATE_REPO
         val noRedirect = client.newBuilder().followRedirects(false).build()
 
-        // 1) /releases/latest redirects to /releases/tag/<tag>
-        val tag = noRedirect.newCall(
-            Request.Builder()
-                .url("https://github.com/$repo/releases/latest")
-                .header("User-Agent", "Downify/${BuildConfig.VERSION_NAME}")
-                .build()
-        ).execute().use { response ->
-            when {
-                response.code == 404 -> return null
-                response.isRedirect -> {
-                    val location = response.header("Location").orEmpty()
-                    if (!location.contains("/tag/")) return null
-                    java.net.URLDecoder.decode(location.substringAfterLast("/tag/").substringBefore('?'), "UTF-8")
+        // 1) /releases/latest redirects to /releases/tag/<tag>.
+        // A renamed repository adds one more redirect first (old name -> new name -> tag), so follow up to 5 hops.
+        var hop = "https://github.com/$repo/releases/latest"
+        var foundTag: String? = null
+        var newRepo = repo
+        for (i in 0 until 5) {
+            val step = noRedirect.newCall(
+                Request.Builder()
+                    .url(hop)
+                    .header("User-Agent", "Downify/${BuildConfig.VERSION_NAME}")
+                    .build()
+            ).execute().use { response ->
+                when {
+                    response.code == 404 -> return null
+                    response.isRedirect -> {
+                        val location = response.header("Location").orEmpty()
+                        if (location.isEmpty()) return null
+                        response.request.url.resolve(location)?.toString() ?: return null
+                    }
+                    else -> throw UpdateException("Update server problem (${response.code})")
                 }
-                else -> throw UpdateException("Update server problem (${response.code})")
             }
+            if (step.contains("/tag/")) {
+                foundTag = java.net.URLDecoder.decode(step.substringAfterLast("/tag/").substringBefore('?'), "UTF-8")
+                Regex("^https://github\\.com/([^/]+/[^/]+)/releases/").find(step)?.let { newRepo = it.groupValues[1] }
+                break
+            }
+            hop = step
         }
+        val tag = foundTag ?: return null
 
         // 2) the release's file list page holds the link to the APK
         val html = client.newCall(
             Request.Builder()
-                .url("https://github.com/$repo/releases/expanded_assets/$tag")
+                .url("https://github.com/$newRepo/releases/expanded_assets/$tag")
                 .header("User-Agent", "Downify/${BuildConfig.VERSION_NAME}")
                 .build()
         ).execute().use { response ->
@@ -198,7 +211,7 @@ class UpdateManager private constructor(context: Context) {
         return JSONObject()
             .put("tag_name", tag)
             .put("body", "")
-            .put("html_url", "https://github.com/$repo/releases/tag/$tag")
+            .put("html_url", "https://github.com/$newRepo/releases/tag/$tag")
             .put("assets", assets)
             .toString()
     }
