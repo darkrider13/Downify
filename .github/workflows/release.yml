@@ -1,7 +1,7 @@
 name: Build and Release
 
 # Every push to the main branch builds a signed APK and publishes it as a GitHub Release.
-# The app's update checker reads the latest release, so a new build shows up inside Downix.
+# The app's update checker reads the latest release, so a new build shows up inside Downify.
 on:
   push:
     branches: [main, master]
@@ -81,7 +81,7 @@ jobs:
               *armeabi-v7a*) abi="armeabi-v7a" ;;
               *)             abi="universal" ;;
             esac
-            out="release-apks/Downix-${{ steps.version.outputs.name }}-$abi.apk"
+            out="release-apks/Downify-${{ steps.version.outputs.name }}-$abi.apk"
             echo "APK found: $src -> $out"
             cp "$src" "$out"
             count=$((count + 1))
@@ -108,7 +108,7 @@ jobs:
         run: |
           notes="${COMMIT_MESSAGE:-Manual build}"
           gh release create "v${{ steps.version.outputs.name }}" release-apks/*.apk \
-            --title "Downix ${{ steps.version.outputs.name }}" \
+            --title "Downify ${{ steps.version.outputs.name }}" \
             --notes "$notes" \
             --target "${{ github.sha }}" \
             --latest
