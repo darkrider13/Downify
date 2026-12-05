@@ -213,7 +213,8 @@ data class DownloadItem(
     val activeMs: Long = 0L,         // saved running time (pauses not counted)
     val clockOrigin: Long = -1L,     // while running: SystemClock.elapsedRealtime() minus the running time; -1 = not running
     val connections: Int = 0,        // links: connections open right now (live only)
-    val connNote: String? = null     // links: why the connection limit changed (live only)
+    val connNote: String? = null,    // links: why the connection limit changed (live only)
+    val ioNote: String? = null       // links: network wait vs. storage write share (live only)
 ) {
     /** A finished download that has a recorded running time (older downloads have none, so they show no stats). */
     val hasRunStats: Boolean get() = isCompleted && activeMs > 0L
@@ -273,7 +274,8 @@ private fun DownloadEntity.toItem(live: DownloadUpdate?, seed: SeedStats? = null
             activeMs = activeMs,
             clockOrigin = clockOrigin ?: -1L,
             connections = live.connections,
-            connNote = live.connNote
+            connNote = live.connNote,
+            ioNote = live.ioNote
         )
     } else {
         DownloadItem(

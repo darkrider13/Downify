@@ -94,7 +94,8 @@ data class DownloadUpdate(
     val folderRef: String? = null,     // torrents only, set when COMPLETED: folder of a multi-file torrent
     val resumable: Boolean? = null,    // links only: can the server continue a half file? null = not known (yet)
     val connections: Int = 0,          // links only: connections open right now (multi-connection download)
-    val connNote: String? = null       // links only: why the connection limit was lowered / raised (for the Details popup)
+    val connNote: String? = null,      // links only: why the connection limit was lowered / raised (for the Details popup)
+    val ioNote: String? = null         // links only: share of time spent on network wait vs. disk write (for the Details popup)
 ) {
     val hasKnownSize: Boolean get() = totalBytes > 0
     val progress: Float
@@ -274,6 +275,8 @@ class DownloadEngine(
         @Volatile var stop: Stop? = null
         @Volatile var call: Call? = null
         val calls = CopyOnWriteArrayList<Call>() // the parallel connections of a multi-connection download
+        val readNs = AtomicLong() // time the connections spent waiting for data from the server (diagnostic)
+        val writeNs = AtomicLong() // time the connections spent writing data to the phone's storage (diagnostic)
 
         fun cancelAll() {
             call?.cancel()
@@ -287,7 +290,8 @@ class DownloadEngine(
         @Volatile var mime: String? = null,
         @Volatile var resumable: Boolean? = null,
         @Volatile var conns: Int = 0,
-        @Volatile var connNote: String? = null
+        @Volatile var connNote: String? = null,
+        @Volatile var ioNote: String? = null
     )
 
     private val appContext = context.applicationContext
@@ -888,6 +892,9 @@ class DownloadEngine(
                 var speed = 0L
                 var speedAtRaise = 0L
                 var lastRecoverAt = lastTick
+                var prevRead = session.readNs.get()
+                var prevWrite = session.writeNs.get()
+                var diskShare = -1L // smoothed share (0..100) of connection time spent writing to storage
                 publish(id, DownloadState.DOWNLOADING, lastBytes, 0L)
                 while (true) {
                     delay(TICK_MS)
@@ -902,6 +909,19 @@ class DownloadEngine(
                     lastBytes = bytes
                     val silent = now - lastMoveAt.get() >= STALL_NOTICE_MS
                     metas[id]?.conns = active.get()
+                    run {
+                        val r = session.readNs.get()
+                        val w = session.writeNs.get()
+                        val dr = r - prevRead
+                        val dw = w - prevWrite
+                        prevRead = r
+                        prevWrite = w
+                        if (dr + dw > 0) {
+                            val share = dw * 100 / (dr + dw)
+                            diskShare = if (diskShare < 0) share else (diskShare * 8 + share * 2) / 10
+                            metas[id]?.ioNote = "Waiting for server ${100 - diskShare}% · writing to storage ${diskShare}%"
+                        }
+                    }
                     publish(
                         id, DownloadState.DOWNLOADING, bytes, speed,
                         error = if (silent) "No data · reconnecting" else null
@@ -1015,14 +1035,18 @@ class DownloadEngine(
                         val end = piece.end
                         if (pos >= end) break
                         val want = minOf(buffer.size.toLong(), end - pos).toInt()
+                        val t0 = System.nanoTime()
                         val n = input.read(buffer, 0, want)
+                        session.readNs.addAndGet(System.nanoTime() - t0)
                         if (n == -1) break
                         // the piece may have been shortened while this read was waiting
                         val room = minOf(n.toLong(), piece.end - pos).toInt()
                         if (room > 0) {
                             val bytes = ByteBuffer.wrap(buffer, 0, room)
                             var at = pos
+                            val w0 = System.nanoTime()
                             while (bytes.hasRemaining()) at += channel.write(bytes, at)
+                            session.writeNs.addAndGet(System.nanoTime() - w0)
                             piece.pos = pos + room
                         }
                         if (room < n) break
@@ -1237,7 +1261,8 @@ class DownloadEngine(
                 savingPercent = savingPercent,
                 resumable = meta?.resumable,
                 connections = meta?.conns ?: 0,
-                connNote = meta?.connNote
+                connNote = meta?.connNote,
+                ioNote = meta?.ioNote
             )
         )
     }

@@ -461,6 +461,7 @@ internal fun DetailsDialog(
                         "${item.connections} open" + (item.connNote?.let { "\n$it" } ?: "")
                     )
                 }
+                item.ioNote?.let { note -> add { DetailRow("Where the time goes", note) } }
             }
         }
         var drag by remember { mutableStateOf(0f) }
